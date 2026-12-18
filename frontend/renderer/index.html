@@ -158,6 +158,24 @@
         </div>
       </section>
 
+      <section class="settings-group">
+        <h2 class="settings-group-title">关系进展</h2>
+        <div class="settings-row">
+          <div class="settings-copy">
+            <div class="settings-label">当前状态</div>
+            <div class="settings-desc">只记录你们明确说出的关系变化，不设好感度分数</div>
+          </div>
+          <span id="relationship-badge" class="relationship-badge" data-status="secret_crush" aria-live="polite">心意藏在心里</span>
+        </div>
+        <div class="settings-row">
+          <div class="settings-copy">
+            <div class="settings-label">重置关系进展</div>
+            <div class="settings-desc">仅回到尚未表白的状态，不清空聊天历史、长期记忆或固定人设</div>
+          </div>
+          <button type="button" id="btn-reset-relationship" class="settings-danger-btn" title="仅重置关系进展" aria-label="重置关系进展">重置进展</button>
+        </div>
+      </section>
+
       <div id="settings-status" class="settings-status" role="status" aria-live="polite"></div>
       <div class="settings-note">设置保存在本机，重启后仍会保留。</div>
     </div>

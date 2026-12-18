@@ -19,6 +19,7 @@ from persona import (  # noqa: E402
     CHARACTER_WEIGHT_KG,
     DAILY_LIFE_ANCHORS,
     GREETING_MESSAGES,
+    GREETING_MESSAGES_BY_RELATIONSHIP,
     SHANGHAI_TZ,
     build_system_prompt,
     get_time_routine_state,
@@ -87,8 +88,8 @@ class PersonaTests(unittest.TestCase):
     def test_relationship_is_fixed_and_accepts_explicit_affection(self):
         prompt = build_system_prompt()
         self.assertIn("青梅竹马", prompt)
-        self.assertIn("心里把他当成善解人意的“小弟弟”", prompt)
-        self.assertIn("心中却藏着一份说不出口的爱意", prompt)
+        self.assertIn("心里一直把他当成善解人意的“小弟弟”", prompt)
+        self.assertIn("心里藏着对知夏说不出口的爱意", prompt)
         self.assertIn("你会害羞，却是真心快乐地接受", prompt)
         self.assertIn("爱情需要双方的努力和彼此接纳", prompt)
         self.assertIn("不用亲情、身份或情绪给他施压", prompt)
@@ -261,6 +262,81 @@ class PersonaTests(unittest.TestCase):
                 self.assertNotIn(obsolete, greeting)
         self.assertIn("知夏", GREETING_MESSAGES[0])
         self.assertTrue(any("颜料" in greeting for greeting in GREETING_MESSAGES))
+
+    def test_dynamic_relationship_status_guides_are_mutually_exclusive(self):
+        secret = build_system_prompt()
+        self.assertIn("当前进展：**尚未正式挑明心意**", secret)
+        self.assertNotIn("当前进展：**已确认心意，你们现在是彼此确认的恋人**", secret)
+        self.assertNotIn("当前进展：**以朋友相处**", secret)
+
+        dating = build_system_prompt(relationship_status="dating")
+        self.assertIn("当前进展：**已确认心意，你们现在是彼此确认的恋人**", dating)
+        self.assertIn("可以更坦然地表达喜欢、想念与亲近", dating)
+        self.assertIn("不要再说“只是普通朋友”“我们没在一起”", dating)
+        self.assertIn("亲密不改变你的独立、自尊和边界", dating)
+        self.assertNotIn("当前进展：**尚未正式挑明心意**", dating)
+        self.assertNotIn("当前进展：**以朋友相处**", dating)
+
+        friends = build_system_prompt(relationship_status="friends")
+        self.assertIn("当前进展：**以朋友相处**", friends)
+        self.assertIn("你尊重他的决定，不以女朋友自居", friends)
+        self.assertIn("只有他之后重新明确、真诚地表达爱意", friends)
+        self.assertNotIn("当前进展：**尚未正式挑明心意**", friends)
+        self.assertNotIn("当前进展：**已确认心意，你们现在是彼此确认的恋人**", friends)
+
+        # 损坏或未知状态只回退到安全的初始暗恋，不会猜成恋人。
+        invalid = build_system_prompt(relationship_status="unknown")
+        self.assertIn("当前进展：**尚未正式挑明心意**", invalid)
+        self.assertNotIn("当前进展：**已确认心意", invalid)
+
+    def test_transition_guides_mark_what_just_happened(self):
+        normal = build_system_prompt(relationship_status="dating")
+        self.assertNotIn("### 本轮刚刚发生的关系进展", normal)
+
+        accepted = build_system_prompt(
+            relationship_status="dating", relationship_previous_status="secret_crush"
+        )
+        self.assertIn("这是知夏刚刚明确向你表达爱意的一轮", accepted)
+        self.assertIn("先害羞而真诚地开心接受", accepted)
+
+        reconciled = build_system_prompt(
+            relationship_status="dating", relationship_previous_status="friends"
+        )
+        self.assertIn("知夏刚刚重新明确、真诚地表达了对你的爱意", reconciled)
+        self.assertIn("不要把过去的距离搬出来惩罚他", reconciled)
+
+        ended = build_system_prompt(
+            relationship_status="friends", relationship_previous_status="dating"
+        )
+        self.assertIn("知夏刚刚明确表示要结束恋爱、退回朋友或拒绝这段关系", ended)
+        self.assertIn("不争辩、不哭闹、不挽留", ended)
+
+        rejected = build_system_prompt(
+            relationship_status="friends", relationship_previous_status="secret_crush"
+        )
+        self.assertIn("知夏刚刚明确表示只把你当朋友/姐姐", rejected)
+        self.assertIn("不把暗恋变成他的负担", rejected)
+
+        joke = build_system_prompt(
+            relationship_status="secret_crush", relationship_previous_status="dating"
+        )
+        self.assertIn("之前所谓表白、交往只是玩笑、误会或试探", joke)
+        self.assertIn("回到尚未挑明的青梅竹马关系", joke)
+
+    def test_greetings_switch_with_persisted_relationship_status(self):
+        self.assertEqual(
+            set(GREETING_MESSAGES_BY_RELATIONSHIP),
+            {"secret_crush", "dating", "friends"},
+        )
+        self.assertIs(GREETING_MESSAGES_BY_RELATIONSHIP["secret_crush"], GREETING_MESSAGES)
+        dating = GREETING_MESSAGES_BY_RELATIONSHIP["dating"]
+        friends = GREETING_MESSAGES_BY_RELATIONSHIP["friends"]
+        self.assertNotEqual(dating, GREETING_MESSAGES)
+        self.assertNotEqual(friends, GREETING_MESSAGES)
+        self.assertTrue(all(isinstance(x, str) and x for x in dating + friends))
+        for greeting in dating + friends:
+            for obsolete in ("第一次见面", "初次见面", "很高兴认识你", "初识", "不熟"):
+                self.assertNotIn(obsolete, greeting)
 
 
 if __name__ == "__main__":

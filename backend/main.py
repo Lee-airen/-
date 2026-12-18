@@ -153,8 +153,9 @@ def clear_history(user_id: str):
     return {
         "status": "ok",
         "persona": "preserved",
+        "relationship": "preserved",
         "cooldown": "reset",
-        "message": "对话历史已清空，小星的固定人设与关系保留",
+        "message": "对话历史已清空，小星的固定人设与关系进展保留",
     }
 
 
@@ -184,9 +185,22 @@ def delete_memory(user_id: str, memory_id: str):
 
 @app.delete("/api/memories/{user_id}")
 def clear_memories(user_id: str):
-    """清空对话历史与长期记忆；固定人设与关系保留，只重置临时心情和边界冷却。"""
+    """清空对话历史与长期记忆；固定人设与关系进展保留，只重置临时心情和边界冷却。"""
     result = engine.clear_memories(user_id)
     return result
+
+# ===== 关系进展 API =====
+
+@app.get("/api/relationship/{user_id}")
+def get_relationship(user_id: str):
+    """读取关系进展摘要；默认尚未表白，不返回本机证据原文。"""
+    return {"user_id": user_id, "relationship": engine.get_relationship(user_id)}
+
+
+@app.post("/api/relationship/reset/{user_id}")
+def reset_relationship(user_id: str):
+    """仅重置关系进展；不清空历史、摘要、长期记忆或固定人设。"""
+    return {"user_id": user_id, "relationship": engine.reset_relationship(user_id)}
 
 
 # ===== 情绪系统 API =====

@@ -292,6 +292,37 @@ ipcMain.handle('emotion:get', async (event, userId) => {
   }
 });
 
+// ===== 关系进展 IPC =====
+
+ipcMain.handle('relationship:get', async (event, userId) => {
+  try {
+    const response = await fetch(
+      `${BASE_URL}/api/relationship/${encodeURIComponent(userId)}`
+    );
+    if (!response.ok) {
+      return { error: `后端返回 HTTP ${response.status}` };
+    }
+    return await response.json();
+  } catch (error) {
+    return { error: error.message };
+  }
+});
+
+ipcMain.handle('relationship:reset', async (event, userId) => {
+  try {
+    const response = await fetch(
+      `${BASE_URL}/api/relationship/reset/${encodeURIComponent(userId)}`,
+      { method: 'POST' }
+    );
+    if (!response.ok) {
+      return { error: `后端返回 HTTP ${response.status}` };
+    }
+    return await response.json();
+  } catch (error) {
+    return { error: error.message };
+  }
+});
+
 // ===== 短期历史回填 =====
 
 ipcMain.handle('history:get', async (event, userId, limit) => {

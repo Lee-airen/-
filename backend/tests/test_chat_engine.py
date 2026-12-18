@@ -23,7 +23,12 @@ from chat_engine import (
     _LEGACY_PERSONA_CUTOFF_TS,
     _FIXED_PERSONA_CUTOFF_TS,
 )
-from persona import build_system_prompt, GREETING_MESSAGES, SHANGHAI_TZ
+from persona import (
+    build_system_prompt,
+    GREETING_MESSAGES,
+    GREETING_MESSAGES_BY_RELATIONSHIP,
+    SHANGHAI_TZ,
+)
 from summary_store import SummaryStore
 
 
@@ -46,7 +51,20 @@ class ChatEngineTests(unittest.TestCase):
         self.addCleanup(self.env_patch.stop)
         self.data_dir_path = make_temp_dir()
         self.addCleanup(shutil.rmtree, self.data_dir_path, True)
-        self.engine = ChatEngine(api_key="test-key", data_dir=str(self.data_dir_path))
+        # 默认不调用外部模型；涉及关系事件的测试会显式替换分类器返回值。
+        self.engine = ChatEngine(
+            api_key="test-key",
+            data_dir=str(self.data_dir_path),
+            relationship_classifier=self._keep_relationship_status,
+        )
+
+    @staticmethod
+    def _keep_relationship_status(current_status, _message):
+        return {
+            "next_status": current_status,
+            "confidence": "low",
+            "reason": "test default: do not change",
+        }
 
     def _seed_history(self, pairs, start_pair=0):
         for i in range(pairs):
@@ -225,8 +243,9 @@ class ChatEngineTests(unittest.TestCase):
     def test_summary_prompt_enforces_entity_roles(self):
         self.assertIn("禁止使用“我”“你”“咱”", _SUMMARY_SYSTEM_PROMPT)
         self.assertIn("小星和小星聊天", _SUMMARY_SYSTEM_PROMPT)
-        self.assertIn("只有对话中明确发生的亲昵表达、表白或双方确认", _SUMMARY_SYSTEM_PROMPT)
-        self.assertIn("过时人设说法，直接删去", _SUMMARY_SYSTEM_PROMPT)
+        self.assertIn("摘要只记录聊天事实，不管理当前关系状态", _SUMMARY_SYSTEM_PROMPT)
+        self.assertIn("不要因为一句玩笑就写成表白或交往", _SUMMARY_SYSTEM_PROMPT)
+        self.assertIn("过时状态判断，直接删去", _SUMMARY_SYSTEM_PROMPT)
 
     def test_legacy_a_replies_are_hidden_from_model_context(self):
         history = self.engine._get_history("u1")
@@ -755,6 +774,209 @@ class ChatEngineTests(unittest.TestCase):
         self.assertIn("不会大吵大闹", combined)
         self.assertIn("艺术是理想的、自由的、纯粹的", combined)
         self.assertNotIn("边界保护模式", messages[0]["content"])
+    # ===== 关系进展里程碑集成测试 =====
+
+    def _set_relationship_decision(self, next_status, confidence="high"):
+        self.engine._relationship_classifier_override = mock.Mock(
+            return_value={
+                "next_status": next_status,
+                "confidence": confidence,
+                "reason": "test classification",
+            }
+        )
+        return self.engine._relationship_classifier_override
+
+    def test_confession_moves_state_to_dating_and_marks_transition_turn(self):
+        classifier = self._set_relationship_decision("dating")
+        text = "小星姐，我喜欢你，我想和你在一起。"
+        messages = self.engine._build_messages("u1", text)
+        classifier.assert_called_once_with("secret_crush", text)
+
+        entry = self.engine.relationship_state.get("u1")
+        self.assertEqual(entry["status"], "dating")
+        self.assertEqual(entry["reason"], "explicit_confession")
+        self.assertEqual(entry["evidence"], text)
+        prompt = messages[0]["content"]
+        self.assertIn("当前进展：**已确认心意，你们现在是彼此确认的恋人**", prompt)
+        self.assertIn("这是知夏刚刚明确向你表达爱意的一轮", prompt)
+        self.assertIn("先害羞而真诚地开心接受", prompt)
+        self.assertNotIn("当前进展：**尚未正式挑明心意**", prompt)
+
+    def test_only_high_confidence_valid_decisions_change_state(self):
+        cases = (
+            {"next_status": "dating", "confidence": "low", "reason": "模糊"},
+            {"next_status": "dating", "confidence": "medium", "reason": "可能"},
+            {"next_status": "unknown", "confidence": "high", "reason": "非法"},
+            {"next_status": "secret_crush", "confidence": "high",
+             "reason": "从朋友状态不能直接回到未挑明", "current": "friends"},
+            None,
+        )
+        for index, decision in enumerate(cases):
+            with self.subTest(decision=decision):
+                user_id = f"u_guard_{index}"
+                status_before = (decision or {}).get("current", "secret_crush")
+                self.engine.relationship_state.set_status(user_id, status_before)
+                self.engine._relationship_classifier_override = mock.Mock(return_value=decision)
+                messages = self.engine._build_messages(user_id, "小星姐，我喜欢你")
+                self.assertEqual(self.engine.relationship_state.get_status(user_id), status_before)
+                self.assertIn("当前进展：**尚未正式挑明心意**" if status_before == "secret_crush"
+                              else "当前进展：**以朋友相处**", messages[0]["content"])
+
+    def test_classifier_failure_or_non_candidate_keeps_baseline(self):
+        classifier = mock.Mock(side_effect=RuntimeError("classifier down"))
+        self.engine._relationship_classifier_override = classifier
+        messages = self.engine._build_messages("u1", "小星姐，我喜欢你")
+        classifier.assert_called_once()
+        self.assertEqual(self.engine.relationship_state.get_status("u1"), "secret_crush")
+        self.assertIn("当前进展：**尚未正式挑明心意**", messages[0]["content"])
+
+        classifier = mock.Mock()
+        self.engine._relationship_classifier_override = classifier
+        messages = self.engine._build_messages("u1", "今天复习得有点累，颜料在做什么？")
+        classifier.assert_not_called()
+        self.assertEqual(self.engine.relationship_state.get_status("u1"), "secret_crush")
+
+    def test_ambiguous_kindness_can_be_rejected_by_classifier_without_state_change(self):
+        classifier = self._set_relationship_decision("secret_crush", confidence="low")
+        messages = self.engine._build_messages("u1", "小星姐，我喜欢你做的饭")
+        classifier.assert_called_once()
+        self.assertEqual(self.engine.relationship_state.get_status("u1"), "secret_crush")
+        self.assertIn("当前进展：**尚未正式挑明心意**", messages[0]["content"])
+
+    def test_dating_state_survives_restart_summary_and_clear_operations(self):
+        self._set_relationship_decision("dating")
+        self.engine._build_messages("u1", "小星姐，我喜欢你，做我女朋友吧。")
+        self.engine._summary_store.save("u1", "旧摘要里还说两人只是普通朋友。", 0.0)
+
+        reopened = ChatEngine(
+            api_key="test-key",
+            data_dir=str(self.data_dir_path),
+            relationship_classifier=self._keep_relationship_status,
+        )
+        self.assertEqual(reopened.relationship_state.get_status("u1"), "dating")
+        self.assertIn(reopened.get_greeting("u1"), GREETING_MESSAGES_BY_RELATIONSHIP["dating"])
+
+        messages = reopened._build_messages("u1", "今天过得还不错，你呢？")
+        main_prompt = messages[0]["content"]
+        self.assertIn("当前进展：**已确认心意，你们现在是彼此确认的恋人**", main_prompt)
+        self.assertNotIn("当前进展：**尚未正式挑明心意**", main_prompt)
+        self.assertNotIn("这是知夏刚刚明确向你表达爱意的一轮", main_prompt)
+        summary_message = next(
+            message["content"] for message in messages
+            if message.get("role") == "system" and "旧摘要里还说" in message.get("content", "")
+        )
+        self.assertIn("不是关系状态依据", summary_message)
+        self.assertIn("当前关系进展", summary_message)
+
+        reopened.clear_history("u1")
+        self.assertEqual(reopened.relationship_state.get_status("u1"), "dating")
+        reopened.memory_manager.set_single_fact("u1", "name", "知夏")
+        result = reopened.clear_memories("u1")
+        self.assertEqual(result["relationship"], "preserved")
+        self.assertEqual(result["persona"], "preserved")
+        self.assertEqual(reopened.relationship_state.get_status("u1"), "dating")
+        self.assertIsNone(reopened.memory_manager.get_slot_value("u1", "name"))
+
+        reopened_again = ChatEngine(
+            api_key="test-key",
+            data_dir=str(self.data_dir_path),
+            relationship_classifier=self._keep_relationship_status,
+        )
+        prompt = reopened_again._build_messages("u1", "我回来啦")[0]["content"]
+        self.assertIn("你们现在是彼此确认的恋人", prompt)
+        self.assertNotIn("当前进展：**尚未正式挑明心意**", prompt)
+
+    def test_breakup_moves_dating_to_friends_then_reconciliation_back_to_dating(self):
+        self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
+        classifier = self._set_relationship_decision("friends")
+        breakup = "小星姐，我想我们还是做朋友吧。"
+        messages = self.engine._build_messages("u1", breakup)
+        classifier.assert_called_once_with("dating", breakup)
+        entry = self.engine.relationship_state.get("u1")
+        self.assertEqual(entry["status"], "friends")
+        self.assertEqual(entry["reason"], "relationship_ended")
+        prompt = messages[0]["content"]
+        self.assertIn("当前进展：**以朋友相处**", prompt)
+        self.assertIn("知夏刚刚明确表示要结束恋爱、退回朋友或拒绝这段关系", prompt)
+        self.assertNotIn("当前进展：**已确认心意", prompt)
+        self.assertIn(self.engine.get_greeting("u1"), GREETING_MESSAGES_BY_RELATIONSHIP["friends"])
+
+        classifier = self._set_relationship_decision("dating")
+        reconcile = "小星姐，我还是很喜欢你。我们重新在一起吧。"
+        messages = self.engine._build_messages("u1", reconcile)
+        classifier.assert_called_once_with("friends", reconcile)
+        self.assertEqual(self.engine.relationship_state.get_status("u1"), "dating")
+        self.assertEqual(
+            self.engine.relationship_state.get("u1")["reason"],
+            "reconciliation_confession",
+        )
+        prompt = messages[0]["content"]
+        self.assertIn("知夏刚刚重新明确、真诚地表达了对你的爱意", prompt)
+        self.assertNotIn("当前进展：**以朋友相处**", prompt)
+
+    def test_joke_correction_moves_dating_back_to_secret_crush(self):
+        self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
+        classifier = self._set_relationship_decision("secret_crush")
+        text = "刚才说喜欢你是开玩笑的，别当真。"
+        messages = self.engine._build_messages("u1", text)
+        classifier.assert_called_once_with("dating", text)
+        entry = self.engine.relationship_state.get("u1")
+        self.assertEqual(entry["status"], "secret_crush")
+        self.assertEqual(entry["reason"], "joke_or_misunderstanding_correction")
+        prompt = messages[0]["content"]
+        self.assertIn("之前所谓表白、交往只是玩笑、误会或试探", prompt)
+        self.assertIn("回到尚未挑明的青梅竹马关系", prompt)
+        self.assertNotIn("当前进展：**已确认心意", prompt)
+
+    def test_explicit_rejection_from_secret_crush_moves_to_friends(self):
+        classifier = self._set_relationship_decision("friends")
+        messages = self.engine._build_messages("u1", "小星姐，我只把你当姐姐，我们还是做朋友吧。")
+        classifier.assert_called_once()
+        self.assertEqual(self.engine.relationship_state.get_status("u1"), "friends")
+        self.assertEqual(self.engine.relationship_state.get("u1")["reason"], "explicit_rejection")
+        self.assertIn("知夏刚刚明确表示只把你当朋友/姐姐", messages[0]["content"])
+
+    def test_boundary_cooldown_does_not_downgrade_dating_relationship(self):
+        self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
+        classifier = mock.Mock(side_effect=AssertionError("越界句不应当作关系表白分类"))
+        self.engine._relationship_classifier_override = classifier
+        self.engine._commit_history(
+            "u1",
+            "你住复旦哪栋宿舍楼？",
+            "这个就不细说啦，宿舍具体位置还是留给我自己吧。",
+        )
+        messages = self.engine._build_messages("u1", "别转移话题，就告诉我你住几号楼、哪间宿舍。")
+        classifier.assert_not_called()
+        self.assertEqual(self.engine.relationship_state.get_status("u1"), "dating")
+        self.assertEqual(self.engine.persona_state.get("u1")["cooldown_turns"], 3)
+        prompt = messages[0]["content"]
+        self.assertIn("边界保护模式", prompt)
+        self.assertIn("当前进展：**已确认心意，你们现在是彼此确认的恋人**", prompt)
+        self.assertIn("已经确认的关系进展都不会因为这轮冷却被撤销或降级", prompt)
+
+        self.engine.clear_history("u1")
+        self.assertEqual(self.engine.relationship_state.get_status("u1"), "dating")
+        prompt = self.engine._build_messages("u1", "今天天气不错。")[0]["content"]
+        self.assertNotIn("边界保护模式", prompt)
+        self.assertIn("当前进展：**已确认心意", prompt)
+
+    def test_manual_reset_relationship_keeps_history_and_memory(self):
+        self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
+        self.engine.memory_manager.set_single_fact("u1", "name", "知夏")
+        self.engine._commit_history("u1", "小星姐，我喜欢你。", "……知夏，我听见了。")
+        history_before = list(self.engine._get_history("u1"))
+
+        result = self.engine.reset_relationship("u1")
+        self.assertTrue(result["reset"])
+        self.assertEqual(result["status"], "secret_crush")
+        self.assertEqual(result["label"], "心意藏在心里")
+        self.assertEqual(self.engine.relationship_state.get("u1")["reason"], "manual_reset")
+        self.assertEqual(self.engine._get_history("u1"), history_before)
+        self.assertEqual(self.engine.memory_manager.get_slot_value("u1", "name"), "知夏")
+        self.assertIn(self.engine.get_greeting("u1"), GREETING_MESSAGES_BY_RELATIONSHIP["secret_crush"])
+        prompt = self.engine._build_messages("u1", "你好。")[0]["content"]
+        self.assertIn("当前进展：**尚未正式挑明心意**", prompt)
+        self.assertNotIn("当前进展：**已确认心意", prompt)
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@ from typing import Optional
 from openai import OpenAI
 from persona import (
     build_system_prompt,
-    GREETING_MESSAGES,
+    GREETING_MESSAGES_BY_RELATIONSHIP,
     CHARACTER_CITY,
     SHANGHAI_TZ,
     USER_CANONICAL_NAME,
@@ -19,6 +19,13 @@ from persona import (
     USER_CANONICAL_HOMETOWN,
 )
 from persona_state_store import PersonaStateStore
+from relationship_state_store import RelationshipStateStore
+from relationship_events import (
+    classify_relationship_event,
+    is_valid_transition,
+    relationship_event_candidate,
+    transition_reason,
+)
 from boundary_guard import detect_boundary_event
 from history_store import HistoryStore
 from summary_store import SummaryStore
@@ -97,12 +104,12 @@ _SUMMARY_SYSTEM_PROMPT = """你是“小星”聊天应用的对话摘要助手�
 - 不得写“小星和小星聊天”“用户对用户说”这种主体互换的句子，严禁用小星指代用户。例如正确写法是“小星表示和用户聊天很舒服”，错误写法是“小星表示和小星聊天很舒服”。
 要求：
 1. 用中文、第三人称，简洁，控制在 250 字左右。
-2. 保留用户明确说过的个人信息、偏好、计划、约定、重要事件、未完成话题和关系语境。
-3. 不要编造、不要推测、不要添加原文没有的信息；不确定的内容不写。只有对话中明确发生的亲昵表达、表白或双方确认，才可以记成关系进展；不要替任何一方补出没有说过的感情或承诺。
+2. 保留用户明确说过的个人信息、偏好、计划、约定、重要事件和未完成话题；可以记具体发生过的对话事实，但不要概括或输出“当前是什么关系”。
+3. 不要编造、不要推测、不要添加原文没有的信息；不确定的内容不写。不要替任何一方补出没有说过的感情或承诺，也不要因为一句玩笑就写成表白或交往。
 4. 已有摘要与新增对话合并，删除重复和过时内容；冲突时以新增对话为准。
 5. 不要输出标题、来源链接、搜索过程或无关寒暄。
 6. 只保留对后续聊天有用的事实和进展，不逐字复述原话。
-7. 摘要只记录聊天事实。小星的固定身份、成长经历和两人的青梅竹马关系由主提示词提供，不要写成推测；旧摘要里若出现“初识/熟悉/挚友阶段、刚认识、独居的自由插画师、我们只是普通朋友”等过时人设说法，直接删去，不要延续。
+7. 摘要只记录聊天事实，不管理当前关系状态。小星的固定身份、成长经历、两人的关系底色以及当前是暗恋、交往还是朋友，都由主提示词的固定档案与动态“当前关系进展”提供，一律不要写进摘要；旧摘要里若出现“初识/熟悉/挚友阶段、刚认识、独居的自由插画师、已经交往/退回朋友”等过时状态判断，直接删去，不要延续。
 只输出摘要正文。"""
 
 _LEGACY_PERSONA_CUTOFF_TS = datetime.fromisoformat("2026-12-15T20:00:00+08:00").timestamp()
@@ -258,7 +265,13 @@ def _is_pure_local_time_question(text: str) -> bool:
 class ChatEngine:
     """核心对话引擎，封装 DeepSeek API 调用 + Mem0 长期记忆"""
 
-    def __init__(self, api_key: str, model: str = "deepseek-flash", data_dir: str = None):
+    def __init__(
+        self,
+        api_key: str,
+        model: str = "deepseek-flash",
+        data_dir: str = None,
+        relationship_classifier=None,
+    ):
         # DeepSeek 使用 OpenAI 兼容接口
         base_url = os.getenv("DEEPSEEK_BASE_URL", "").strip() or "https://api.deepseek.com"
         self.client = OpenAI(
@@ -272,6 +285,9 @@ class ChatEngine:
         self._history = HistoryStore(data_dir=data_dir)
         self._summary_store = SummaryStore(data_dir=data_dir)
         self.persona_state = PersonaStateStore(data_dir=data_dir)
+        self.relationship_state = RelationshipStateStore(data_dir=data_dir)
+        # 测试可注入纯函数；None 时使用项目自己的 DeepSeek 分类器。
+        self._relationship_classifier_override = relationship_classifier
         self.settings_store = SettingsStore(data_dir=data_dir)
         self.emotion_manager = EmotionManager(data_dir=data_dir)
         self.histories: dict[str, list] = {}
@@ -342,7 +358,7 @@ class ChatEngine:
             history.append({"role": "assistant", "content": reply, "ts": reply_ts})
 
     def clear_history(self, user_id: str):
-        """清空短期上下文、临时边界冷却和小星心情；不影响固定人设与长期记忆。"""
+        """清空短期上下文、临时边界冷却和小星心情；保留固定人设、关系进展与长期记忆。"""
         self.histories[user_id] = []
         self._history.clear(user_id)
         self._summary_store.clear(user_id)
@@ -561,6 +577,49 @@ class ChatEngine:
             cursor = float(ts)
         return count
 
+    # ===== 关系进展里程碑 =====
+
+    def _classify_relationship_event(self, current_status: str, user_message: str):
+        """优先用注入的测试分类器；生产环境只对候选句调用一次小模型。"""
+        if self._relationship_classifier_override is not None:
+            return self._relationship_classifier_override(current_status, user_message)
+        return classify_relationship_event(
+            self.client, self.model, current_status, user_message
+        )
+
+    def _maybe_update_relationship(self, user_id: str, user_message: str, now: datetime) -> dict:
+        """
+        只把明确、真诚、高置信的关系事件写入独立状态。
+
+        候选筛选前不调用模型；分类失败或结果不合法时保持原状态，绝不猜测升级。
+        """
+        current = self.relationship_state.get_status(user_id)
+        unchanged = {"previous_status": current, "status": current, "changed": False}
+        if not relationship_event_candidate(current, user_message):
+            return unchanged
+        try:
+            decision = self._classify_relationship_event(current, user_message)
+        except Exception as e:
+            print(f"[WARN] 关系事件判定失败，保持原状态: {type(e).__name__}", flush=True)
+            return unchanged
+        if not isinstance(decision, dict):
+            return unchanged
+        confidence = str(decision.get("confidence", "")).strip().lower()
+        next_status = decision.get("next_status")
+        if confidence != "high" or not is_valid_transition(current, next_status):
+            return unchanged
+
+        reason = transition_reason(current, next_status)
+        self.relationship_state.set_status(
+            user_id,
+            next_status,
+            reason=reason,
+            evidence=user_message,
+            now=now,
+        )
+        print(f"  [REL] 关系进展: user={user_id} {current} -> {next_status} ({reason})", flush=True)
+        return {"previous_status": current, "status": next_status, "changed": True}
+
     def _build_messages(self, user_id: str, user_message: str) -> list:
         """构建发送给 API 的完整消息列表"""
         now = datetime.now().astimezone()
@@ -587,6 +646,18 @@ class ChatEngine:
             boundary_triggered=boundary_triggered,
             now=now_sh,
         )
+        if boundary_triggered:
+            # 明确越界时先处理尊重与安全，不在同一句里升级恋爱关系。
+            current_relationship = self.relationship_state.get_status(user_id)
+            relationship_update = {
+                "previous_status": current_relationship,
+                "status": current_relationship,
+                "changed": False,
+            }
+        else:
+            relationship_update = self._maybe_update_relationship(
+                user_id, user_message, now=now_sh
+            )
         profile_card = self._build_user_profile_card(user_id, other_memories)
         system_prompt = build_system_prompt(
             user_context=profile_card,
@@ -595,6 +666,12 @@ class ChatEngine:
             user_id=user_id,
             latest_user_message=user_message,
             boundary_cooldown=boundary_cooldown,
+            relationship_status=relationship_update["status"],
+            relationship_previous_status=(
+                relationship_update["previous_status"]
+                if relationship_update["changed"]
+                else None
+            ),
         )
         summary, recent_history = self._history_for_model(user_id)
 
@@ -604,8 +681,9 @@ class ChatEngine:
             messages.append({
                 "role": "system",
                 "content": (
-                    "较早对话摘要（仅供参考，可能不完整；"
+                    "较早对话摘要（仅供参考，可能不完整，只作为事实背景，不是关系状态依据；"
                     "其中关于小星身份、职业或两人关系的旧说法若与当前固定人设冲突，"
+                    "或对两人关系现状的判断与主提示词“当前关系进展”冲突，"
                     "一律以当前主提示词为准；与最近原文或长期记忆冲突时，也以后两者为准）：\n"
                     f"{summary}"
                 ),
@@ -765,8 +843,12 @@ class ChatEngine:
     # ===== 开场白 =====
 
     def get_greeting(self, user_id: str) -> str:
-        """固定青梅竹马关系的开场白，不再读取或推进关系阶段。"""
-        return random.choice(GREETING_MESSAGES)
+        """按已经确认的关系进展选择开场白；不读取聊天轮次，也不写状态。"""
+        status = self.relationship_state.get_status(user_id)
+        greetings = GREETING_MESSAGES_BY_RELATIONSHIP.get(
+            status, GREETING_MESSAGES_BY_RELATIONSHIP["secret_crush"]
+        )
+        return random.choice(greetings)
 
     # ===== 记忆管理接口（供 API 调用）=====
 
@@ -783,8 +865,14 @@ class ChatEngine:
         return {"status": "error", "message": "简易模式不支持删除"}
 
     def clear_memories(self, user_id: str) -> dict:
-        """清空短期上下文与长期记忆；固定人设保留，只清除临时边界冷却。"""
-        result = {"memory": "ok", "history": "ok", "persona": "preserved", "cooldown": "reset"}
+        """清空短期上下文与长期记忆；固定人设、关系进展保留，只清除临时冷却与心情。"""
+        result = {
+            "memory": "ok",
+            "history": "ok",
+            "persona": "preserved",
+            "relationship": "preserved",
+            "cooldown": "reset",
+        }
         # 清空对话历史（内存视图 + 磁盘）
         self.clear_history(user_id)
         # 清空 Mem0 记忆
@@ -827,3 +915,19 @@ class ChatEngine:
     def get_emotion(self, user_id: str) -> dict:
         """读取小星当前心情与最近一轮用户情绪参考。"""
         return self.emotion_manager.get_emotion(user_id)
+
+    # ===== 关系进展接口 =====
+
+    def get_relationship(self, user_id: str) -> dict:
+        """读取持久化的关系进展摘要（不返回本机证据原文）。"""
+        return self.relationship_state.describe(user_id)
+
+    def reset_relationship(self, user_id: str) -> dict:
+        """仅把关系进展重置回尚未表白；不动聊天、摘要、长期记忆或固定人设。"""
+        self.relationship_state.reset(user_id, now=datetime.now(SHANGHAI_TZ))
+        result = self.relationship_state.describe(user_id)
+        result.update({
+            "reset": True,
+            "message": "关系进展已重置为尚未表白的状态",
+        })
+        return result

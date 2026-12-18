@@ -126,7 +126,7 @@ test('心情徽章支持新版害羞与克制生气标签', () => {
   assert.equal(badge.dataset.mood, 'upset');
 });
 
-test('清空对话的确认和提示都说明固定人设与关系保留', async () => {
+test('清空对话的确认和提示都说明固定人设与关系进展保留', async () => {
   const dom = createApp();
   const { window } = dom;
   let confirmation = '';
@@ -140,15 +140,15 @@ test('清空对话的确认和提示都说明固定人设与关系保留', async
   await tick();
   await tick();
 
-  assert.match(confirmation, /固定人设与你们的关系不会改变/);
+  assert.match(confirmation, /固定人设与已经确认的关系进展不会改变/);
   assert.match(confirmation, /不会回到初识|不会改变/);
   assert.doesNotMatch(confirmation, /关系状态会重置为初识/);
   const systemText = window.document.querySelector('#messages .message.system').textContent;
-  assert.match(systemText, /固定人设与关系保留/);
+  assert.match(systemText, /固定人设与关系进展保留/);
   assert.doesNotMatch(systemText, /关系状态已回到初识/);
 });
 
-test('清空全部记忆的确认和提示都说明固定人设与关系保留', async () => {
+test('清空全部记忆的确认和提示都说明固定人设与关系进展保留', async () => {
   const dom = createApp();
   const { window } = dom;
   let confirmation = '';
@@ -160,9 +160,9 @@ test('清空全部记忆的确认和提示都说明固定人设与关系保留',
 
   await window.clearAllMemories();
 
-  assert.match(confirmation, /固定人设与你们的关系会保留/);
+  assert.match(confirmation, /固定人设与已经确认的关系进展会保留/);
   assert.doesNotMatch(confirmation, /关系会回到初识/);
   const systemText = window.document.querySelector('#messages .message.system').textContent;
-  assert.match(systemText, /固定人设与关系保留/);
+  assert.match(systemText, /固定人设与关系进展保留/);
   assert.doesNotMatch(systemText, /关系状态已全部清空/);
 });

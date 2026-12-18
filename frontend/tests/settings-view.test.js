@@ -53,6 +53,17 @@ function createApp() {
     updateSettings: async (userId, patch) => ({
       settings: { ...DEFAULT_SETTINGS, ...patch },
     }),
+    getRelationship: async () => ({
+      relationship: { status: 'dating', label: '已确认心意' },
+    }),
+    resetRelationship: async (userId) => ({
+      relationship: {
+        status: 'secret_crush',
+        label: '心意藏在心里',
+        reset: true,
+        message: '关系进展已重置为尚未表白的状态',
+      },
+    }),
   };
   window.confirm = () => true;
   window.alert = () => {};
@@ -175,4 +186,80 @@ test('打开设置会关闭记忆面板，打开记忆会关闭设置', () => {
   window.toggleMemoryPanel();
   assert.equal(doc.getElementById('memory-panel').classList.contains('hidden'), false);
   assert.equal(doc.getElementById('settings-panel').classList.contains('hidden'), true);
+});
+
+test('关系进展徽章显示后端状态并支持三种标签回退', async () => {
+  const dom = createApp();
+  const { window } = dom;
+  const badge = window.document.getElementById('relationship-badge');
+  let askedUser = '';
+  window.api.getRelationship = async (userId) => {
+    askedUser = userId;
+    return { relationship: { status: 'dating', label: '已确认心意' } };
+  };
+
+  await window.loadRelationship();
+  assert.equal(askedUser, 'default_user');
+  assert.equal(badge.textContent, '已确认心意');
+  assert.equal(badge.dataset.status, 'dating');
+
+  window.applyRelationshipMeta({ status: 'friends' });
+  assert.equal(badge.textContent, '以朋友相处');
+  assert.equal(badge.dataset.status, 'friends');
+  window.applyRelationshipMeta({ status: 'secret_crush' });
+  assert.equal(badge.textContent, '心意藏在心里');
+  assert.equal(badge.dataset.status, 'secret_crush');
+});
+
+test('重置关系进展先二次确认，成功后只更新关系状态', async () => {
+  const dom = createApp();
+  const { window } = dom;
+  const doc = window.document;
+  const badge = doc.getElementById('relationship-badge');
+  window.applyRelationshipMeta({ status: 'dating', label: '已确认心意' });
+  const calls = [];
+  window.api.resetRelationship = async (userId) => {
+    calls.push(userId);
+    return {
+      relationship: { status: 'secret_crush', label: '心意藏在心里', reset: true },
+    };
+  };
+
+  let confirmation = '';
+  window.confirm = (message) => {
+    confirmation = message;
+    return false;
+  };
+  const cancelled = await window.resetRelationship();
+  assert.equal(cancelled, null);
+  assert.equal(calls.length, 0);
+  assert.equal(badge.dataset.status, 'dating');
+  assert.match(confirmation, /只会回到尚未表白的状态/);
+  assert.match(confirmation, /聊天历史、长期记忆、固定人设和情绪仍会保留/);
+
+  window.confirm = () => true;
+  const result = await window.resetRelationship();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0], 'default_user');
+  assert.equal(result.status, 'secret_crush');
+  assert.equal(badge.textContent, '心意藏在心里');
+  assert.equal(badge.dataset.status, 'secret_crush');
+  assert.match(doc.getElementById('settings-status').textContent, /已重置为尚未表白的状态/);
+  assert.equal(doc.getElementById('btn-reset-relationship').disabled, false);
+});
+
+test('重置关系进展失败时保留旧徽章并提示错误', async () => {
+  const dom = createApp();
+  const { window } = dom;
+  const doc = window.document;
+  const badge = doc.getElementById('relationship-badge');
+  window.applyRelationshipMeta({ status: 'dating', label: '已确认心意' });
+  window.api.resetRelationship = async () => ({ error: '后端未连接' });
+
+  const result = await window.resetRelationship();
+  assert.equal(result, null);
+  assert.equal(badge.dataset.status, 'dating');
+  assert.equal(badge.textContent, '已确认心意');
+  assert.match(doc.getElementById('settings-status').textContent, /重置失败：后端未连接/);
+  assert.equal(doc.getElementById('btn-reset-relationship').disabled, false);
 });

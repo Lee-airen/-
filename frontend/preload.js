@@ -50,6 +50,14 @@ contextBridge.exposeInMainWorld('api', {
   getEmotion: (userId) =>
     ipcRenderer.invoke('emotion:get', userId),
 
+  // ===== 关系进展 =====
+
+  getRelationship: (userId) =>
+    ipcRenderer.invoke('relationship:get', userId),
+
+  resetRelationship: (userId) =>
+    ipcRenderer.invoke('relationship:reset', userId),
+
   // ===== 流式对话 =====
 
   // 发起一次流式请求；结果通过 onStreamEvent 推送，返回值只用于收尾状态

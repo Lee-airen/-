@@ -9,6 +9,7 @@ backend/data/memory_facts.json
 backend/data/persona_state.json
 backend/data/settings.json
 backend/data/emotion_state.json
+backend/data/relationship_state.json
 backend/data/*.tmp
 backend/data/*.broken.*
 backend/data/chroma_db/

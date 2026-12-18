@@ -21,6 +21,12 @@ const MOOD_LABELS = Object.freeze({
   upset: '生气',
 });
 
+const RELATIONSHIP_LABELS = Object.freeze({
+  secret_crush: '心意藏在心里',
+  dating: '已确认心意',
+  friends: '以朋友相处',
+});
+
 // ===== 状态管理 =====
 const state = {
   userId: 'default_user',
@@ -30,6 +36,7 @@ const state = {
   memoryEnabled: false,
   settingsPanelOpen: false,
   settings: { ...DEFAULT_SETTINGS },
+  relationship: { status: 'secret_crush', label: RELATIONSHIP_LABELS.secret_crush },
 
   // ===== 流式对话 =====
   requestId: 0,           // 自增序号，用于把事件匹配到对应请求
@@ -64,6 +71,8 @@ const elements = {
   settingsPanel: document.getElementById('settings-panel'),
   btnCloseSettings: document.getElementById('btn-close-settings'),
   settingsStatus: document.getElementById('settings-status'),
+  relationshipBadge: document.getElementById('relationship-badge'),
+  btnResetRelationship: document.getElementById('btn-reset-relationship'),
 };
 
 // ===== 工具函数 =====
@@ -208,6 +217,54 @@ async function loadEmotion() {
     }
   } catch (error) {
     /* 后端暂时不可用时保留默认徽章 */
+  }
+}
+
+function applyRelationshipMeta(meta) {
+  if (!elements.relationshipBadge || !meta || !meta.status) return;
+  const label = meta.label || RELATIONSHIP_LABELS[meta.status] || '未知状态';
+  state.relationship = { status: meta.status, label };
+  elements.relationshipBadge.textContent = label;
+  elements.relationshipBadge.dataset.status = meta.status;
+}
+
+async function loadRelationship() {
+  if (!window.api || typeof window.api.getRelationship !== 'function') return;
+  try {
+    const result = await window.api.getRelationship(state.userId);
+    const meta = result && (result.relationship || result);
+    if (meta && !meta.error && meta.status) applyRelationshipMeta(meta);
+  } catch (error) {
+    /* 后端暂时不可用时保留默认状态文案 */
+  }
+}
+
+async function resetRelationship() {
+  if (!window.api || typeof window.api.resetRelationship !== 'function') {
+    setSettingsStatus('当前版本不支持重置关系进展', 'error');
+    return null;
+  }
+  const confirmed = window.confirm(
+    '确定重置关系进展吗？\n这只会回到尚未表白的状态；聊天历史、长期记忆、固定人设和情绪仍会保留。此操作不可撤销。'
+  );
+  if (!confirmed) return null;
+  const button = elements.btnResetRelationship;
+  if (button) button.disabled = true;
+  setSettingsStatus('正在重置关系进展…', '');
+  try {
+    const result = await window.api.resetRelationship(state.userId);
+    const meta = result && (result.relationship || result);
+    if (!meta || result.error || !meta.status) {
+      throw new Error((result && result.error) || '重置失败');
+    }
+    applyRelationshipMeta(meta);
+    setSettingsStatus('关系进展已重置为尚未表白的状态', 'ok');
+    return meta;
+  } catch (error) {
+    setSettingsStatus(`重置失败：${error.message}`, 'error');
+    return null;
+  } finally {
+    if (button) button.disabled = false;
   }
 }
 
@@ -585,6 +642,7 @@ function toggleSettingsPanel() {
   setSettingsStatus('', '');
   applySettings();
   elements.settingsPanel.classList.remove('hidden');
+  loadRelationship();
 }
 
 async function loadMemories() {
@@ -667,13 +725,14 @@ async function loadMemories() {
 }
 
 async function clearAllMemories() {
-  if (!window.confirm('确定清空对话历史和全部长期记忆吗？小星的固定人设与你们的关系会保留；聊天记录、记忆、当前心情与临时边界冷却会被清空，此操作不可撤销。')) return;
+  if (!window.confirm('确定清空对话历史和全部长期记忆吗？小星的固定人设与已经确认的关系进展会保留；聊天记录、记忆、当前心情与临时边界冷却会被清空，此操作不可撤销。')) return;
   const result = await window.api.clearMemories(state.userId);
   if (result.status === 'ok' || result.memory === 'ok') {
     elements.messages.innerHTML = '';
     state.messageCount = 0;
-    addSystemMessage('对话历史、长期记忆、当前心情和临时边界冷却已全部清空；小星的固定人设与关系保留');
+    addSystemMessage('对话历史、长期记忆、当前心情和临时边界冷却已全部清空；小星的固定人设与关系进展保留');
     await loadEmotion();
+    await loadRelationship();
     if (state.memoryPanelOpen) {
       loadMemories();
     }
@@ -711,13 +770,14 @@ elements.input.addEventListener('input', () => {
 
 elements.btnClear.addEventListener('click', async () => {
   if (state.messageCount === 0) return;
-  if (!window.confirm('确定清空对话历史吗？小星的固定人设与你们的关系不会改变；当前心情和临时边界冷却会重置，此操作不可撤销。')) return;
+  if (!window.confirm('确定清空对话历史吗？小星的固定人设与已经确认的关系进展不会改变；当前心情和临时边界冷却会重置，此操作不可撤销。')) return;
   const result = await window.api.clearHistory(state.userId);
   if (result.status === 'ok') {
     elements.messages.innerHTML = '';
     state.messageCount = 0;
-    addSystemMessage('对话已清空，小星的固定人设与关系保留');
+    addSystemMessage('对话已清空，小星的固定人设与关系进展保留');
     await loadEmotion();
+    await loadRelationship();
   }
 });
 
@@ -731,6 +791,9 @@ if (elements.btnSettings) {
 }
 if (elements.btnCloseSettings) {
   elements.btnCloseSettings.addEventListener('click', closeSettingsPanel);
+}
+if (elements.btnResetRelationship) {
+  elements.btnResetRelationship.addEventListener('click', resetRelationship);
 }
 
 document.querySelectorAll('[data-font-size-option]').forEach((btn) => {
@@ -786,6 +849,7 @@ async function init() {
     setConnectionStatus(true);
     await loadSettings();
     await loadEmotion();
+    await loadRelationship();
 
     if (health.memory_available) {
       elements.btnMemory.style.opacity = '1';
