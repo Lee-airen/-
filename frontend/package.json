@@ -1,0 +1,19 @@
+{
+  "name": "ai-chatbot",
+  "version": "1.0.0",
+  "description": "AI 聊天机器人 - 有人设、有记忆的桌面应用",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "backend": "cd ../backend && python main.py",
+    "dev": "concurrently \"npm run backend\" \"npm run start\"",
+    "test": "node --test tests/avatar-state.test.js tests/sse-parser.test.js tests/message-view.test.js tests/settings-view.test.js tests/emotion-view.test.js"
+  },
+  "dependencies": {
+    "concurrently": "^8.2.0"
+  },
+  "devDependencies": {
+    "electron": "^28.0.0",
+    "jsdom": "^24.1.3"
+  }
+}

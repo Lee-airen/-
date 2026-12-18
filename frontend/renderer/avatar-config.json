@@ -1,0 +1,34 @@
+{
+  "modelRoot": "../models/xiaoxing",
+  "modelFile": "xiaoxing.model3.json",
+  "vendor": {
+    "pixi": "./vendor/pixi.min.js",
+    "live2d": "./vendor/pixi-live2d-display/cubism4.min.js"
+  },
+  "portrait": {
+    "base": "./assets/xiaoxing-base.png",
+    "expressions": "./assets/xiaoxing-expressions.png",
+    "expressionGrid": {
+      "cols": 3,
+      "rows": 2
+    },
+    "expressionMap": {
+      "neutral": 0,
+      "smile": 1,
+      "talk": 2,
+      "surprise": 3,
+      "sad": 4,
+      "wink": 5
+    }
+  },
+  "motion": {
+    "breathAmp": 0.012,
+    "breathPeriod": 3800,
+    "parallaxMax": 12,
+    "talkPulse": 0.02,
+    "smoothing": 0.08
+  },
+  "sizeRatio": 0.36,
+  "minWidth": 180,
+  "maxWidth": 420
+}

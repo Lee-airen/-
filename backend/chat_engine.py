@@ -1,0 +1,829 @@
+"""
+对话引擎 - 调用 DeepSeek API，集成 Mem0 长期记忆
+"""
+
+import os
+import json
+import re
+import threading
+from datetime import datetime
+from typing import Optional
+from openai import OpenAI
+from persona import (
+    build_system_prompt,
+    GREETING_MESSAGES,
+    CHARACTER_CITY,
+    SHANGHAI_TZ,
+    USER_CANONICAL_NAME,
+    USER_CANONICAL_LOCATION,
+    USER_CANONICAL_HOMETOWN,
+)
+from persona_state_store import PersonaStateStore
+from boundary_guard import detect_boundary_event
+from history_store import HistoryStore
+from summary_store import SummaryStore
+from settings_store import SettingsStore
+from emotion_manager import EmotionManager
+import random
+
+
+_WEEKDAYS_CN = "一二三四五六日"
+_CN_DIGITS = "零一二三四五六七八九"
+_WEB_SEARCH_TOOLS = [{"type": "deepseek_web_search"}]
+_FALLBACK_REPLY = "我不太清楚"
+_LOCAL_TIME_QUESTION_RE = re.compile(
+    r"^(?:小星[，,\s]*)?"
+    r"(?:(?:请问|那个|话说)[，,\s]*)?"
+    r"(?:(?:你?知道|你?能告诉我|你可以告诉我)[，,\s]*)?"
+    r"(?:现在|当前|目前|今天|今日)?[，,\s]*"
+    r"(?:是)?"
+    r"(?:的)?"
+    r"(?:"
+    r"几点(?:钟)?(?:了)?|"
+    r"多少点(?:了)?|"
+    r"什么时间(?:了)?|"
+    r"什么时候(?:了)?|"
+    r"几月几号(?:了)?|"
+    r"几号(?:了)?|"
+    r"星期几(?:了)?|"
+    r"周几(?:了)?|"
+    r"礼拜几(?:了)?|"
+    r"日期(?:是)?(?:多少|几号)?(?:了)?|"
+    r"时间(?:是)?(?:多少)?(?:了)?"
+    r")"
+    r"(?:吗|啊|呀|呢|吧|啦)?"
+    r"[？?。.!！\s]*$"
+)
+_CITY_QUESTION_RE = re.compile(
+    r"(?:(?:哪(?:个|座|里|儿)|什么|所在|当前).{0,8}(?:城市|地方)|"
+    r"(?:城市|地方).{0,6}(?:在哪|在哪里|是哪里|是哪儿|是什么)|"
+    r"(?:你|您).{0,4}(?:在|住).{0,4}哪(?:里|儿|个)?)"
+)
+_HOMETOWN_QUESTION_RE = re.compile(
+    r"(?:老家|家乡|故乡|祖籍|籍贯).{0,12}"
+    r"(?:哪(?:里|儿|个|座)?|什么城市|什么地方|是哪里|是哪|是哪儿)|"
+    r"(?:你|您).{0,6}哪里人"
+)
+_CURRENT_PLACE_QUESTION_RE = re.compile(
+    r"(?:你|您)(?:现在|目前|如今|当前|平时|通常)?\s*"
+    r"(?:住在|住|在|生活在)\s*.{0,4}?"
+    r"(?:哪(?:里|儿|个|座)?|什么城市|什么地方)|"
+    r"(?:你|您)的?现居地.{0,6}(?:哪|什么)|"
+    r"(?:你|您)现居.{0,4}哪"
+)
+_CITY_REPLY_RE = re.compile(r"^[A-Za-z\u4e00-\u9fff][A-Za-z\u4e00-\u9fff·\-\s]{1,19}$")
+_CITY_REPLY_BLACKLIST = {
+    "不知道", "不清楚", "随便", "你猜", "算了", "不用了", "不用",
+    "没有", "不想", "不能", "不会", "好吧", "可以", "行", "好",
+    "嗯", "哦", "是", "是的", "对", "对的", "不要", "别", "不了",
+}
+_CITY_REPLY_BLOCK_RE = re.compile(
+    r"(?:天气|气温|温度|下雨|下雪|预报|不知道|不清楚|随便|你猜|算了|不用|"
+    r"工作|上学|读书|旅游|好玩|好吃|谁|什么|怎么|为什么|多少)"
+)
+_CITY_REPLY_QUESTION_RE = re.compile(r"[?？]|(?:吗|呢)\s*$|什么|哪|谁|怎么|为什么|多少")
+
+_HISTORY_WINDOW = 40
+_SUMMARY_TRIGGER = 60
+_SUMMARY_BATCH = 20
+_SUMMARY_MAX_TOKENS = 400
+_SUMMARY_MAX_CHARS = 2000
+_SESSION_GAP_SECONDS = 30 * 60
+_SUMMARY_SYSTEM_PROMPT = """你是“小星”聊天应用的对话摘要助手。把较早的聊天压缩成后续聊天可参考的背景摘要。
+固定称谓：
+- “用户”指和助手对话的聊天者。
+- “小星”指助手本人。
+- 摘要正文必须使用“用户”和“小星”这两个实体名，禁止使用“我”“你”“咱”等第一/第二人称代词（直接引用用户原话且加引号的情况除外）。
+- 不得写“小星和小星聊天”“用户对用户说”这种主体互换的句子，严禁用小星指代用户。例如正确写法是“小星表示和用户聊天很舒服”，错误写法是“小星表示和小星聊天很舒服”。
+要求：
+1. 用中文、第三人称，简洁，控制在 250 字左右。
+2. 保留用户明确说过的个人信息、偏好、计划、约定、重要事件、未完成话题和关系语境。
+3. 不要编造、不要推测、不要添加原文没有的信息；不确定的内容不写。只有对话中明确发生的亲昵表达、表白或双方确认，才可以记成关系进展；不要替任何一方补出没有说过的感情或承诺。
+4. 已有摘要与新增对话合并，删除重复和过时内容；冲突时以新增对话为准。
+5. 不要输出标题、来源链接、搜索过程或无关寒暄。
+6. 只保留对后续聊天有用的事实和进展，不逐字复述原话。
+7. 摘要只记录聊天事实。小星的固定身份、成长经历和两人的青梅竹马关系由主提示词提供，不要写成推测；旧摘要里若出现“初识/熟悉/挚友阶段、刚认识、独居的自由插画师、我们只是普通朋友”等过时人设说法，直接删去，不要延续。
+只输出摘要正文。"""
+
+_LEGACY_PERSONA_CUTOFF_TS = datetime.fromisoformat("2026-12-15T20:00:00+08:00").timestamp()
+_FIXED_PERSONA_CUTOFF_TS = datetime.fromisoformat("2026-12-18T18:00:00+08:00").timestamp()
+_LEGACY_PERSONA_REPLY_RE = re.compile(
+    r"(?:没有(?:现实(?:中|里)?的?)?固定(?:的)?(?:城市|住址|住处|居住城市)|"
+    r"固定住哪个城市|我在哪不重要|"
+    r"待在这段聊天里|只能(?:在聊天里|这样陪你)|"
+    r"没有(?:能|能真正|真正)?赴约的能力|"
+    r"无法(?:真正)?赴约|没法真的出门|现实里我真没法出门|"
+    r"精神上.{0,10}陪你)"
+)
+_LEGACY_RELATIONSHIP_REPLY_RE = re.compile(
+    r"(?:初识阶段|熟悉阶段|挚友阶段|"
+    r"(?:第一次|初次)见面|(?:很高兴|很开心)认识你|"
+    r"我们(?:还|只|只是|算是|不过是)?(?:是)?(?:才刚认识|不熟|普通朋友|朋友而已|朋友)|"
+    r"(?:我|小星)(?:只|只是|一直)把你当(?:普通)?(?:朋友|弟弟|小弟弟)|"
+    r"请自重|关系(?:还)?没到(?:那一步|那份上)|从(?:初识|陌生)开始)"
+)
+
+
+def _is_legacy_persona_reply(message: dict) -> bool:
+    """只从模型上下文隐藏与当前固定人设冲突的旧助手回复，不改历史原文。"""
+    if message.get("role") != "assistant":
+        return False
+    ts = message.get("ts", 0)
+    text = message.get("content") or ""
+    if ts < _LEGACY_PERSONA_CUTOFF_TS and _LEGACY_PERSONA_REPLY_RE.search(text):
+        return True
+    if ts < _FIXED_PERSONA_CUTOFF_TS and (
+        _LEGACY_RELATIONSHIP_REPLY_RE.search(text)
+        or _LEGACY_PERSONA_REPLY_RE.search(text)
+    ):
+        return True
+    return False
+
+
+def _looks_like_city_question(text: str) -> bool:
+    return bool(_CITY_QUESTION_RE.search(text or ""))
+
+
+def _city_question_slot(text: str):
+    """判断助手刚问的是现居地还是老家；两个都问时宁可不自动补记。"""
+    text = text or ""
+    has_hometown_word = any(
+        word in text for word in ("老家", "家乡", "故乡", "祖籍", "籍贯")
+    )
+    has_current_word = any(
+        word in text for word in ("现居", "现在住", "目前住", "如今住", "当前住")
+    )
+    if has_hometown_word and has_current_word:
+        return None
+
+    asks_hometown = bool(_HOMETOWN_QUESTION_RE.search(text))
+    asks_current = bool(_CURRENT_PLACE_QUESTION_RE.search(text))
+    if asks_hometown and asks_current:
+        return None
+    if asks_hometown:
+        return "hometown"
+    if asks_current:
+        return "location"
+    # 兼容“哪个城市呀？”这种没有明确主语的追问
+    if _looks_like_city_question(text):
+        return "location"
+    return None
+
+
+def _extract_city_reply(message: str):
+    """把“西安 / 我在西安 / 我住在西安”收敛成城市名；看不出是城市就返回 None。"""
+    raw = (message or "").strip()
+    if not raw:
+        return None
+    if _CITY_REPLY_QUESTION_RE.search(raw):
+        return None
+
+    text = raw.strip(" \t\r\n，,。.！!；;：:")
+    if not text or text in _CITY_REPLY_BLACKLIST:
+        return None
+
+    text = re.sub(r"^(?:现在|目前|如今|当前)\s*", "", text)
+    text = re.sub(r"^我?\s*(?:住在|住|家在|来自|在|是)\s*", "", text)
+    text = re.sub(r"^我\s*", "", text)
+    if len(text) > 2:
+        text = re.sub(r"[的了呀呢吧啊哦啦诶哟嘛喔]+$", "", text)
+        text = re.sub(r"(?:的|人)$", "", text)
+
+    if _CITY_REPLY_BLOCK_RE.search(text):
+        return None
+    if not _CITY_REPLY_RE.fullmatch(text):
+        return None
+    return text
+
+
+def _cn_number(number: int) -> str:
+    """把 0–59 转成中文数字，供中文口语报时使用。"""
+    if number < 10:
+        return _CN_DIGITS[number]
+    if number < 20:
+        return "十" + (_CN_DIGITS[number % 10] if number % 10 else "")
+    tens, ones = divmod(number, 10)
+    return _CN_DIGITS[tens] + "十" + (_CN_DIGITS[ones] if ones else "")
+
+
+def _chinese_colloquial_time(now: datetime) -> str:
+    """返回例如“晚上九点四十二分”的中文口语时间。"""
+    hour = now.hour
+    if hour < 5:
+        period = "凌晨"
+    elif hour < 8:
+        period = "早上"
+    elif hour < 12:
+        period = "上午"
+    elif hour < 13:
+        period = "中午"
+    elif hour < 18:
+        period = "下午"
+    else:
+        period = "晚上"
+
+    if hour == 0:
+        hour_cn = "零"
+    elif hour <= 12:
+        hour_cn = _cn_number(hour)
+    else:
+        hour_cn = _cn_number(hour - 12)
+
+    minute = now.minute
+    if minute == 0:
+        minute_cn = "整"
+    elif minute < 10:
+        minute_cn = f"零{_cn_number(minute)}分"
+    else:
+        minute_cn = f"{_cn_number(minute)}分"
+    return f"{period}{hour_cn}点{minute_cn}"
+
+
+def _authoritative_time_text(now: datetime) -> str:
+    """组装给模型的权威时间字符串，包含日期、星期、24 小时制与中文口语。"""
+    weekday = _WEEKDAYS_CN[now.weekday()]
+    timezone_name = now.tzname() or now.strftime("%z")
+    timezone_part = f"，{timezone_name}" if timezone_name else ""
+    return (
+        f"{now.strftime('%Y-%m-%d')} 星期{weekday} {now.strftime('%H:%M')}"
+        f"（{_chinese_colloquial_time(now)}{timezone_part}）"
+    )
+
+
+def _is_pure_local_time_question(text: str) -> bool:
+    """判断是不是只问本机时间/日期/星期，避免这类问题触发联网搜索。"""
+    return bool(_LOCAL_TIME_QUESTION_RE.match((text or "").strip()))
+
+
+class ChatEngine:
+    """核心对话引擎，封装 DeepSeek API 调用 + Mem0 长期记忆"""
+
+    def __init__(self, api_key: str, model: str = "deepseek-flash", data_dir: str = None):
+        # DeepSeek 使用 OpenAI 兼容接口
+        base_url = os.getenv("DEEPSEEK_BASE_URL", "").strip() or "https://api.deepseek.com"
+        self.client = OpenAI(
+            api_key=api_key,
+            base_url=base_url
+        )
+        self.model = model
+        self._data_dir = data_dir
+
+        # 对话历史（短期）：磁盘持久化 + 内存视图，重启后端后仍能接上文
+        self._history = HistoryStore(data_dir=data_dir)
+        self._summary_store = SummaryStore(data_dir=data_dir)
+        self.persona_state = PersonaStateStore(data_dir=data_dir)
+        self.settings_store = SettingsStore(data_dir=data_dir)
+        self.emotion_manager = EmotionManager(data_dir=data_dir)
+        self.histories: dict[str, list] = {}
+
+        # 初始化 Mem0 长期记忆
+        self.memory_manager = None
+        self._init_memory()
+
+    def _init_memory(self):
+        """初始化长期记忆（结构化事实层必装，Mem0 语义层可选）"""
+        try:
+            from memory_manager import MemoryManager
+            self.memory_manager = MemoryManager(data_dir=self._data_dir)
+            if self.memory_manager.mode == "mem0":
+                print("[OK] 长期记忆已加载（结构化事实层 + Mem0 语义层）", flush=True)
+                return
+
+            print("[OK] 长期记忆已加载（结构化事实层，JSON 持久化）", flush=True)
+            # 默认不启用 Mem0；只有显式请求时才输出诊断，避免正常使用时空刷错误。
+            if self.memory_manager.mem0_requested:
+                if not self.memory_manager.mem0_installed:
+                    print("   已请求 Mem0，但未安装依赖；请安装 requirements-mem0.txt 后重启", flush=True)
+                elif self.memory_manager.mem0_error:
+                    print(f"   Mem0 初始化失败：{self.memory_manager.mem0_error}", flush=True)
+        except ImportError:
+            print("[WARN] memory_manager 模块未找到，将不启用长期记忆")
+        except Exception as e:
+            print(f"[WARN] 长期记忆初始化失败，将不启用: {e}")
+
+    def _completion_kwargs(self, messages: list, user_message: str, stream: bool = False) -> dict:
+        """
+        构造模型请求参数。
+
+        纯本地时间/日期/星期问题不传联网搜索工具，避免模型查到错误时区或旧时间；
+        其余问题仍由模型自行决定是否联网搜索。
+        """
+        kwargs = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": 0.8,
+            "max_tokens": 500,
+            "top_p": 0.9,
+            "extra_body": {"thinking": {"type": "disabled"}},
+        }
+        if stream:
+            kwargs["stream"] = True
+        if not _is_pure_local_time_question(user_message):
+            kwargs["tools"] = _WEB_SEARCH_TOOLS
+        return kwargs
+
+    # ===== 对话历史管理（短期记忆）=====
+
+    def _get_history(self, user_id: str) -> list:
+        """获取用户的对话历史（首次访问时从磁盘载入）"""
+        if user_id not in self.histories:
+            self.histories[user_id] = self._history.load(user_id)
+        return self.histories[user_id]
+
+    def _commit_history(self, user_id: str, user_message: str, reply: str):
+        """把一轮对话写入短期历史：内存视图与磁盘同步更新"""
+        history = self._get_history(user_id)
+
+        user_ts = self._history.append(user_id, "user", user_message)
+        history.append({"role": "user", "content": user_message, "ts": user_ts})
+
+        if reply:
+            reply_ts = self._history.append(user_id, "assistant", reply)
+            history.append({"role": "assistant", "content": reply, "ts": reply_ts})
+
+    def clear_history(self, user_id: str):
+        """清空短期上下文、临时边界冷却和小星心情；不影响固定人设与长期记忆。"""
+        self.histories[user_id] = []
+        self._history.clear(user_id)
+        self._summary_store.clear(user_id)
+        self.persona_state.reset(user_id)
+        self.emotion_manager.reset(user_id)
+
+    # ===== 较早对话摘要 =====
+
+    def _summary_state(self, user_id: str, history: list = None):
+        """返回 (摘要信息, 尚未被摘要覆盖的原文消息)。"""
+        if history is None:
+            history = self._get_history(user_id)
+        info = self._summary_store.get(user_id)
+        if not info:
+            return None, list(history)
+        covered_ts = info.get("covered_ts", 0.0)
+        return info, [
+            message for message in history
+            if message.get("ts", 0) > covered_ts
+        ]
+
+    def _summarize_history(self, previous_summary: str, messages: list) -> str:
+        """调用模型把旧摘要和新一批旧消息合并成新的滚动摘要。"""
+        lines = []
+        for message in messages:
+            content = (message.get("content") or "").strip()
+            if not content:
+                continue
+            speaker = "用户" if message.get("role") == "user" else "小星"
+            lines.append(f"{speaker}：{content}")
+        if not lines:
+            return ""
+
+        previous = (previous_summary or "").strip() or "（无）"
+        prompt = (
+            f"已有摘要：\n{previous}\n\n"
+            f"新增对话：\n" + "\n".join(lines)
+        )
+        try:
+            response = self.client.chat.completions.create(
+                model=self.model,
+                messages=[
+                    {"role": "system", "content": _SUMMARY_SYSTEM_PROMPT},
+                    {"role": "user", "content": prompt},
+                ],
+                temperature=0.3,
+                max_tokens=_SUMMARY_MAX_TOKENS,
+                extra_body={"thinking": {"type": "disabled"}},
+            )
+            text = (response.choices[0].message.content or "").strip()
+            text = re.sub(r"^(?:较早对话摘要|对话摘要|摘要)\s*[：:]\s*", "", text)
+            return text[:_SUMMARY_MAX_CHARS]
+        except Exception as e:
+            print(
+                f"[WARN] 较早对话摘要生成失败，继续使用旧摘要和最近原文: {e}",
+                flush=True,
+            )
+            return ""
+
+    def _maybe_update_summary(self, user_id: str):
+        """未摘要原文达到 60 条时，把最旧的 20 条合并进滚动摘要。"""
+        history = self._get_history(user_id)
+        info, pending = self._summary_state(user_id, history)
+        if len(pending) < _SUMMARY_TRIGGER:
+            return
+
+        batch = pending[:_SUMMARY_BATCH]
+        summary_batch = [m for m in batch if not _is_legacy_persona_reply(m)]
+        previous = info.get("summary", "") if info else ""
+        summary = self._summarize_history(previous, summary_batch)
+        if not summary:
+            return
+        covered_ts = batch[-1].get("ts")
+        if not isinstance(covered_ts, (int, float)):
+            return
+        self._summary_store.save(user_id, summary, covered_ts)
+        print(f"  [SUM] 较早对话摘要已更新（合并 {len(batch)} 条）", flush=True)
+
+    def _history_for_model(self, user_id: str):
+        """返回 (摘要正文, 本轮要发送的原文消息)。"""
+        self._maybe_update_summary(user_id)
+        history = self._get_history(user_id)
+        info, pending = self._summary_state(user_id, history)
+        if len(pending) >= _SUMMARY_TRIGGER:
+            # 摘要失败时也不能让未摘要上下文无限增长；退回最近 40 条原文。
+            pending = pending[-_HISTORY_WINDOW:]
+        # 与当前固定人设冲突的旧关系/旧身份回复只从模型上下文和摘要输入隐藏，
+        # 历史文件与界面保留原文。
+        pending = [m for m in pending if not _is_legacy_persona_reply(m)]
+        summary = info.get("summary", "") if info else ""
+        return summary, pending
+
+    # ===== 时间、年份与地点记忆 =====
+
+    def _sync_year_memory(self, user_id: str, now: datetime):
+        """把当前年份维护进单值槽位，供模型和记忆面板使用。"""
+        if self.memory_manager:
+            self.memory_manager.set_single_fact(
+                user_id,
+                "year",
+                str(now.year),
+                raw="系统自动维护当前年份",
+            )
+
+    def _maybe_capture_place(self, user_id: str, user_message: str):
+        """
+        支持“先问地点、用户再答”的地点学习。
+
+        只要助手上一轮确实在问城市、当前回复看起来是一个城市名，就写入；
+        现居地问题和老家问题分别写入 location / hometown，两个都问时
+        不自动补记，避免把老家和现居地混在一起。
+        """
+        if not self.memory_manager:
+            return None
+
+        history = self._get_history(user_id)
+        if not history:
+            return None
+        last_assistant = history[-1]
+        if last_assistant.get("role") != "assistant":
+            return None
+        target_slot = _city_question_slot(last_assistant.get("content", ""))
+        if not target_slot:
+            return None
+        if self.memory_manager.get_slot_value(user_id, target_slot):
+            return None
+
+        city = _extract_city_reply(user_message)
+        if not city:
+            return None
+        self.memory_manager.set_single_fact(user_id, target_slot, city, raw=user_message)
+        return target_slot, city
+
+    def _build_user_profile_card(self, user_id: str, other_memories: list = None) -> str:
+        """构建用户档案卡；固定关系中的知夏是默认值，长期记忆可覆盖近况。"""
+        name = None
+        location = None
+        hometown = None
+        if self.memory_manager:
+            name = self.memory_manager.get_slot_value(user_id, "name")
+            location = self.memory_manager.get_slot_value(user_id, "location")
+            hometown = self.memory_manager.get_slot_value(user_id, "hometown")
+
+        # 文档明确写入了知夏的称呼、就读学校以及与小星同村成长的背景。
+        # 这些是固定人设的默认值，不写入长期记忆；如果知夏后来亲口更正，
+        # memory_facts 中的新值优先，清空记忆后仍能回到这里的基础设定。
+        name = name or USER_CANONICAL_NAME
+        location = location or USER_CANONICAL_LOCATION
+        hometown = hometown or USER_CANONICAL_HOMETOWN
+
+        other_lines = "\n".join(
+            f"  - {memory}" for memory in (other_memories or [])
+        ) or "  - 暂无"
+        return (
+            "=== 用户档案（以下信息仅属于【用户】本人，绝非小星的属性） ===\n"
+            f"- 称呼/名字：{name}\n"
+            f"- 现居地：{location}\n"
+            f"- 家乡/老家：{hometown}\n"
+            "- 其他已知偏好与近况：\n"
+            f"{other_lines}\n"
+            "============================================================\n"
+        )
+
+    def _runtime_context(self, now: datetime) -> str:
+        """运行时只补充精确时间和非用户档案信息；用户档案只在主 system prompt 出现一次。"""
+        return (
+            f"小星本人的常住城市：{CHARACTER_CITY}。\n"
+            f"本轮系统信息（权威时间，必须以此为准）：当前本机时间 {_authoritative_time_text(now)}。"
+            "回答时间、日期、星期问题时，必须严格以这里的时间为准；"
+            "历史对话或摘要中出现的旧时间只是过去记录，禁止沿用、复读或据此猜测当前时间；"
+            "纯本地时间问题不要联网搜索。"
+            "报时时保持小星自然的说话语气，同时明确说出准确的时间点，不要模糊猜测，"
+            "例如不要把九点多说成“快十点半”。"
+            "年份只在相关时提及，不必每次回答都重复。"
+            "天气问题使用现居地；老家/家乡问题使用老家；两者不要混用。"
+            "没有对应记忆时先询问用户，不要猜测。"
+        )
+
+    # ===== 用户上下文构建（融合短期 + 长期记忆）=====
+
+    def _get_other_memories(self, user_id: str, current_query: str = "") -> list:
+        """按当前问题检索与用户有关的补充记忆，固定档案字段由资料卡负责。"""
+        if self.memory_manager and current_query:
+            try:
+                memories = self.memory_manager.retrieve(
+                    user_id=user_id,
+                    query=current_query,
+                    limit=8,
+                )
+                fixed_prefixes = ("名字：", "现居地：", "老家：", "年份：")
+                others = []
+                for memory in memories:
+                    if not memory or any(memory.startswith(prefix) for prefix in fixed_prefixes):
+                        continue
+                    if memory not in others:
+                        others.append(memory)
+                return others[:8]
+            except Exception as e:
+                print(f"记忆检索出错: {e}")
+        return []
+
+    def _count_session_user_turns(self, history: list, now_ts: float) -> int:
+        """统计当前连续会话内已有多少条用户消息（相邻消息间隔不超过 30 分钟）。"""
+        count = 0
+        cursor = now_ts
+        for message in reversed(history or []):
+            if not isinstance(message, dict):
+                break
+            ts = message.get("ts")
+            if not isinstance(ts, (int, float)):
+                break
+            if cursor - float(ts) > _SESSION_GAP_SECONDS:
+                break
+            if message.get("role") == "user":
+                count += 1
+            cursor = float(ts)
+        return count
+
+    def _build_messages(self, user_id: str, user_message: str) -> list:
+        """构建发送给 API 的完整消息列表"""
+        now = datetime.now().astimezone()
+        now_sh = now.astimezone(SHANGHAI_TZ)
+        self._sync_year_memory(user_id, now)
+
+        # 优先从“先问城市再回答”的上下文中学习地点；其次接受本轮新说出的地点。
+        captured_place = self._maybe_capture_place(user_id, user_message)
+        if self.memory_manager:
+            self.memory_manager.remember_places_from_text(user_id, user_message)
+
+        other_memories = self._get_other_memories(user_id, user_message)
+        history = self._get_history(user_id)
+        session_turns = self._count_session_user_turns(history, now.timestamp()) + 1
+        emotion_meta = self.emotion_manager.prepare_turn(
+            user_id,
+            user_message,
+            now=now,
+            session_turns=session_turns,
+        )
+        boundary_triggered = detect_boundary_event(user_message, history)
+        _, boundary_cooldown = self.persona_state.prepare_turn(
+            user_id,
+            boundary_triggered=boundary_triggered,
+            now=now_sh,
+        )
+        profile_card = self._build_user_profile_card(user_id, other_memories)
+        system_prompt = build_system_prompt(
+            user_context=profile_card,
+            current_hour=now_sh.hour,
+            daily_anchor_hint=None,
+            user_id=user_id,
+            latest_user_message=user_message,
+            boundary_cooldown=boundary_cooldown,
+        )
+        summary, recent_history = self._history_for_model(user_id)
+
+        messages = [{"role": "system", "content": system_prompt}]
+
+        if summary:
+            messages.append({
+                "role": "system",
+                "content": (
+                    "较早对话摘要（仅供参考，可能不完整；"
+                    "其中关于小星身份、职业或两人关系的旧说法若与当前固定人设冲突，"
+                    "一律以当前主提示词为准；与最近原文或长期记忆冲突时，也以后两者为准）：\n"
+                    f"{summary}"
+                ),
+            })
+
+        # 摘要之前的旧消息已经压缩；其余原文直接加入。
+        messages.extend(recent_history)
+
+        if captured_place:
+            captured_slot, captured_city = captured_place
+            place_label = "老家" if captured_slot == "hometown" else "现居地"
+            messages.append({
+                "role": "system",
+                "content": (
+                    f"用户刚回答的{place_label}是：{captured_city}。"
+                    "请继续回答用户上一轮正在问的问题；"
+                    "天气和当前位置问题使用现居地，老家/家乡问题使用老家；"
+                    "如果无法确认，只回答“我不太清楚”。"
+                ),
+            })
+
+        messages.append({
+            "role": "system",
+            "content": self._runtime_context(now),
+        })
+
+        messages.append({
+            "role": "system",
+            "content": self.emotion_manager.build_prompt_text(emotion_meta),
+        })
+
+        if _is_pure_local_time_question(user_message):
+            messages.append({
+                "role": "system",
+                "content": (
+                    "本轮是纯本地时间问题：只能使用上面的权威系统时间作答；"
+                    "禁止引用历史对话或摘要中的旧时间，禁止联网搜索；"
+                    "必须给出明确、准确的时间点，同时保持小星自然的陪伴语气。"
+                ),
+            })
+
+        # 加入当前用户消息
+        messages.append({"role": "user", "content": user_message})
+        return messages
+
+    # ===== 核心对话方法 =====
+
+    def chat(self, user_id: str, user_message: str) -> str:
+        """处理一条用户消息，返回机器人回复"""
+        messages = self._build_messages(user_id, user_message)
+
+        try:
+            response = self.client.chat.completions.create(
+                **self._completion_kwargs(messages, user_message)
+            )
+
+            reply = (response.choices[0].message.content or "").strip()
+            if not reply:
+                reply = _FALLBACK_REPLY
+
+            # 记录对话历史（短期，已落盘）
+            self._commit_history(user_id, user_message, reply)
+
+            # 结构化事实先同步落盘，避免回复后立即退出时丢记忆
+            self._store_memory_sync(user_id, user_message, reply)
+            # Mem0 语义层可选，保持异步，不阻塞回复
+            self._store_memory_async(user_id, user_message, reply)
+
+            return reply
+
+        except Exception as e:
+            # 出错也要成对落盘：用户那句 + 小星实际说出来的错误提示，
+            # 否则历史里会留下连续的 user，下一轮上下文就错位
+            print(f"[WARN] 对话请求失败: {e}", flush=True)
+            reply = _FALLBACK_REPLY
+            self._commit_history(user_id, user_message, reply)
+            return reply
+
+    def chat_stream(self, user_id: str, user_message: str):
+        """流式输出版本 - 逐 token 返回"""
+        messages = self._build_messages(user_id, user_message)
+        full_reply = ""
+
+        try:
+            response = self.client.chat.completions.create(
+                **self._completion_kwargs(messages, user_message, stream=True)
+            )
+
+            for chunk in response:
+                if chunk.choices and chunk.choices[0].delta.content:
+                    token = chunk.choices[0].delta.content
+                    full_reply += token
+                    yield token
+
+            if not full_reply:
+                full_reply = _FALLBACK_REPLY
+                yield full_reply
+
+        except Exception as e:
+            # 联网/搜索失败时不给前端展示技术细节；控制台仍保留排查信息。
+            print(f"[WARN] 流式对话失败: {e}", flush=True)
+            if not full_reply:
+                full_reply = _FALLBACK_REPLY
+                yield full_reply
+
+        finally:
+            # 无论正常结束、报错，还是被客户端中断（点"停止"），
+            # 都已产生的那部分内容都要落盘，否则半句话就丢了
+            self._commit_history(user_id, user_message, full_reply)
+            self._store_memory_sync(user_id, user_message, full_reply)
+            self._store_memory_async(user_id, user_message, full_reply)
+
+    # ===== 记忆存储 =====
+
+    def _store_memory_sync(self, user_id: str, user_msg: str, bot_reply: str):
+        """结构化长期事实同步写入本地 JSON；异常不影响本轮回复。"""
+        if not self.memory_manager:
+            return
+        messages = [
+            {"role": "user", "content": user_msg},
+            {"role": "assistant", "content": bot_reply},
+        ]
+        try:
+            result = self.memory_manager.store_facts(
+                user_id=user_id,
+                messages=messages,
+            )
+            if result.get("memories_added", 0) > 0:
+                print(f"  [MEM] 记忆已存储: +{result['memories_added']} 条", flush=True)
+        except Exception as e:
+            print(f"  记忆存储失败: {e}", flush=True)
+
+    def _store_memory_async(self, user_id: str, user_msg: str, bot_reply: str):
+        """仅异步写入可选的 Mem0 语义层；未启用时不创建线程。"""
+        if not self.memory_manager or self.memory_manager.mode != "mem0":
+            return
+
+        messages = [
+            {"role": "user", "content": user_msg},
+            {"role": "assistant", "content": bot_reply},
+        ]
+
+        def _do_store():
+            try:
+                result = self.memory_manager.store_semantic(
+                    user_id=user_id,
+                    messages=messages,
+                )
+                if result.get("status") == "error":
+                    print("  [MEM] Mem0 语义写入失败，结构化事实已保存", flush=True)
+            except Exception as e:
+                print(f"  Mem0 语义写入失败: {e}", flush=True)
+
+        thread = threading.Thread(target=_do_store, daemon=True)
+        thread.start()
+
+    # ===== 开场白 =====
+
+    def get_greeting(self, user_id: str) -> str:
+        """固定青梅竹马关系的开场白，不再读取或推进关系阶段。"""
+        return random.choice(GREETING_MESSAGES)
+
+    # ===== 记忆管理接口（供 API 调用）=====
+
+    def get_memories(self, user_id: str) -> list[dict]:
+        """获取用户所有记忆"""
+        if self.memory_manager:
+            return self.memory_manager.get_all_memories(user_id)
+        return []
+
+    def delete_memory(self, user_id: str, memory_id: str) -> dict:
+        """删除指定记忆"""
+        if self.memory_manager:
+            return self.memory_manager.delete_memory(user_id, memory_id)
+        return {"status": "error", "message": "简易模式不支持删除"}
+
+    def clear_memories(self, user_id: str) -> dict:
+        """清空短期上下文与长期记忆；固定人设保留，只清除临时边界冷却。"""
+        result = {"memory": "ok", "history": "ok", "persona": "preserved", "cooldown": "reset"}
+        # 清空对话历史（内存视图 + 磁盘）
+        self.clear_history(user_id)
+        # 清空 Mem0 记忆
+        if self.memory_manager:
+            mem_result = self.memory_manager.clear_memories(user_id)
+            result["memory"] = mem_result.get("status", "error")
+        return result
+
+    def memory_available(self) -> bool:
+        """检查 Mem0 是否可用"""
+        return self.memory_manager is not None and self.memory_manager.is_available
+
+    def memory_mode(self) -> str:
+        """当前记忆模式：fact（结构化事实层）/ mem0（事实层 + 语义层）/ off"""
+        if self.memory_manager is None:
+            return "off"
+        return self.memory_manager.mode
+
+    def memory_details(self) -> dict:
+        """给启动诊断用的可选语义层状态。"""
+        if self.memory_manager is None:
+            return {"mem0_requested": False, "mem0_error": ""}
+        return {
+            "mem0_requested": self.memory_manager.mem0_requested,
+            "mem0_error": self.memory_manager.mem0_error,
+        }
+
+    # ===== 界面设置接口 =====
+
+    def get_settings(self, user_id: str) -> dict:
+        """获取用户界面设置。"""
+        return self.settings_store.get(user_id)
+
+    def update_settings(self, user_id: str, patch: dict) -> dict:
+        """局部更新用户界面设置。"""
+        return self.settings_store.update(user_id, patch)
+
+    # ===== 情绪接口 =====
+
+    def get_emotion(self, user_id: str) -> dict:
+        """读取小星当前心情与最近一轮用户情绪参考。"""
+        return self.emotion_manager.get_emotion(user_id)

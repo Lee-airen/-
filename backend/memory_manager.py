@@ -1,0 +1,652 @@
+"""
+长期记忆管理模块
+
+两层结构：
+  1. 结构化事实层（FactStore）—— JSON 原子写入，永远可用，重启不丢
+  2. Mem0 语义层（可选）—— 默认关闭；显式开启且装了依赖才启用
+
+设计要点：
+  - mem0 延迟导入。没装 mem0ai 时模块照样能导入，不再整模块崩溃
+  - 默认只使用结构化事实层，Mem0 需要 XIAOXING_ENABLE_MEM0=1 才尝试初始化
+  - 事实按"槽位"存（name/age/location/hometown/job/hobby/...），同槽位新值覆盖旧值
+  - 写入走 临时文件 + os.replace，避免中途崩溃写坏文件
+"""
+
+import json
+import os
+import re
+import threading
+import time
+import uuid
+from typing import Optional
+
+# ---------- mem0 可选依赖 ----------
+try:
+    from mem0 import Memory as _Mem0Memory
+    _MEM0_AVAILABLE = True
+except Exception:
+    _Mem0Memory = None
+    _MEM0_AVAILABLE = False
+
+
+# ---------- 槽位定义 ----------
+
+SLOT_LABELS = {
+    "name": "名字",
+    "age": "年龄",
+    "location": "现居地",
+    "birthday":"生日",
+    "hometown": "老家",
+    "job": "工作",
+    "hobby": "喜好",
+    "dislike": "不喜欢",
+    "goal": "计划",
+    "pet": "宠物",
+    "year": "年份",
+    "other": "信息",
+}
+
+# 属性类事实：单值槽位由最新陈述覆盖；多值槽位允许并存多条。
+SINGLE_VALUE_SLOTS = frozenset({"name", "age", "location", "hometown", "job", "year"})
+MULTI_VALUE_SLOTS = frozenset({"hobby", "dislike", "goal", "pet"})
+_SLOT_OPPOSITES = {"hobby": "dislike", "dislike": "hobby"}
+
+# 顺序有讲究：dislike 必须在 hobby 前面，避免"我不喜欢跑步"被当成"喜欢跑步"
+_PATTERNS = [
+    ("name", re.compile(r"我(?:的名字叫|名字是|叫)\s*([^\s，,。.！!？?；;]{1,12})")),
+    ("age", re.compile(r"我(?:今年|现在)?\s*(\d{1,3})\s*岁")),
+    ("hometown", re.compile(r"我的?(?:老家|家乡|故乡|祖籍)(?:在|是|就是)\s*([^\s，,。.！!？?；;]{1,12})")),
+    ("hometown", re.compile(r"我来自\s*([^\s，,。.！!？?；;]{1,12})")),
+    ("location", re.compile(r"我的?现居地(?:是|在)\s*([^\s，,。.！!？?；;]{1,12})")),
+    ("location", re.compile(r"我(?:住在|家住|现居|常住)\s*([^\s，,。.！!？?；;]{1,12})")),
+    ("location", re.compile(r"我在\s*([^\s，,。.！!？?；;]{1,10}?)(?:工作|上班|读书|上学|念书|生活)")),
+    ("job", re.compile(r"我(?:的工作是|从事|是做|做)\s*([^\s，,。.！!？?；;]{1,16})")),
+    ("dislike", re.compile(r"我(?:不喜欢|讨厌|受不了)\s*([^\s，,。.！!？?；;]{1,20})")),
+    ("hobby", re.compile(r"我(?:喜欢|热爱|超爱|爱|迷上了?)\s*([^\s，,。.！!？?；;]{1,20})")),
+    ("goal", re.compile(r"我(?:打算|计划|准备|想要|想)\s*([^\s，,。.！!？?；;]{1,24})")),
+    ("pet", re.compile(r"我(?:养了\s*(?:一只|只)?|有(?:一只|只))\s*([^\s，,。.！!？?；;]{1,12})")),
+]
+
+# 检索时，query 里出现这些词就给对应槽位加权
+_SLOT_QUERY_HINTS = {
+    "name": ["名字", "叫什么", "称呼", "谁"],
+    "age": ["年龄", "多大", "几岁", "岁"],
+    "location": ["住", "现居", "现在住", "目前住", "城市", "地址"],
+    "hometown": ["老家", "家乡", "故乡", "祖籍", "籍贯", "哪里人", "来自"],
+    "job": ["工作", "职业", "做什么", "干嘛", "上班"],
+    "hobby": ["喜欢", "爱好", "兴趣", "运动", "玩", "平时"],
+    "dislike": ["不喜欢", "讨厌", "受不了"],
+    "goal": ["打算", "计划", "未来", "目标", "准备"],
+    "pet": ["宠物", "养", "猫", "狗"],
+    "year": ["年份", "今年", "哪一年", "现在", "当前", "日期", "时间", "几点"],
+}
+
+_TAIL_NOISE = "的了呀呢吧啊哦啦诶哟嘛喔"
+
+_VALUE_STOPWORDS = frozenset({
+    "你", "您", "他", "她", "它", "你们", "他们", "她们", "它们",
+    "我们", "咱们", "自己", "这", "那", "这个", "那个", "这些", "那些",
+    "这里", "那里", "这儿", "那儿", "什么", "谁", "哪", "哪里", "哪儿",
+    "哪个", "哪些", "怎么", "怎样", "为什么", "多少", "这样", "那样",
+    "大家", "别人", "有人", "我",
+})
+
+_VALUE_BLOCKED_PREFIXES = (
+    "你们", "他们", "她们", "它们", "我们", "咱们", "自己",
+    "你", "您", "他", "她", "它", "我",
+    "这个", "那个", "这些", "那些", "这里", "那里", "这儿", "那儿",
+    "什么", "哪", "谁", "怎么", "怎样", "为什么", "多少",
+)
+
+# 句子/从句边界。转折和并列连接词也作为边界，避免把两个谓宾短语粘成一个值。
+_CLAUSE_SPLIT_RE = re.compile(r"(?:[，,。.!！?？；;\n]+|但是|可是|不过|然而|而且|并且)")
+
+_CONTRAST_PREFIXES = ("但是", "可是", "不过", "然而", "而且", "并且", "但")
+
+_CURRENT_TIME_MARKERS = ("现在", "目前", "如今", "当前")
+_PAST_TIME_MARKERS = (
+    "以前", "曾经", "过去", "小时候", "那时", "当时", "之前",
+    "昨天", "上周", "去年", "刚才", "刚刚", "本来",
+)
+_FUTURE_TIME_MARKERS = (
+    "以后", "将来", "未来", "明天", "下周", "下个月", "明年",
+    "稍后", "等会", "待会",
+)
+_UNCERTAIN_MARKERS = (
+    "可能", "也许", "大概", "好像", "似乎", "听说", "或许",
+    "不确定", "估计", "应该",
+)
+
+_LEADING_TIME_MARKERS = tuple(sorted(
+    _CURRENT_TIME_MARKERS + _PAST_TIME_MARKERS + _FUTURE_TIME_MARKERS,
+    key=len,
+    reverse=True,
+))
+_SUBJECT_FILLERS = tuple(sorted(
+    _CURRENT_TIME_MARKERS
+    + _PAST_TIME_MARKERS
+    + _FUTURE_TIME_MARKERS
+    + ("也", "还", "还是", "一直", "其实", "真的", "确实", "已经", "又",
+       "很", "非常", "特别", "挺", "蛮"),
+    key=len,
+    reverse=True,
+))
+_OTHER_SUBJECT_PREFIXES = (
+    "我们", "咱们", "你们", "他们", "她们", "它们",
+    "你", "您", "他", "她", "它", "大家", "别人", "有人",
+)
+
+_QUESTION_TAIL_RE = re.compile(r"(?:吗|么|呢)\s*$")
+_QUESTION_WORD_RE = re.compile(
+    r"(?:什么|哪(?:里|儿|个|些|位)|谁|怎么|怎样|为什么|多少|"
+    r"几(?:岁|点|号|天|年|月|个|只|位))"
+)
+_PET_MEASURE_ONLY_RE = re.compile(r"^(?:[一二两三四五六七八九十百几\d]+)?只$")
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _bigrams(text: str) -> set:
+    """中文二元组集合，比单字集合更能区分语义"""
+    text = re.sub(r"\s+", "", text or "")
+    if len(text) < 2:
+        return {text} if text else set()
+    return {text[i:i + 2] for i in range(len(text) - 1)}
+
+
+def _clean_value(value: str) -> str:
+    """
+    只做单次、保守的尾部清理。
+
+    不再循环逐字符剥离：短值（例如名字/宠物名“了了”）可能全部是语气字，
+    不能为了展示好看把合法值删空或削成单字。原始整句仍保存在 raw 中。
+    """
+    value = (value or "").strip()
+    value = value.strip(" \t\r\n，,。.！!？?；;：:")
+    if len(value) >= 3 and value[-1] in _TAIL_NOISE:
+        value = value[:-1].rstrip()
+    return value
+
+
+def _strip_leading_prefixes(text: str, prefixes: tuple[str, ...]) -> str:
+    """循环剥离开头的时间/连接词前缀，直到没有匹配。"""
+    if not text:
+        return text
+    changed = True
+    while changed:
+        changed = False
+        text = text.lstrip()
+        for prefix in prefixes:
+            if text.startswith(prefix):
+                text = text[len(prefix):].lstrip()
+                changed = True
+                break
+    return text
+
+
+def _normalize_user_clause(clause: str) -> str:
+    """统一成“我 + 谓语”的结构，并去掉主语后的时间/程度副词。"""
+    rest = clause[1:].lstrip()
+    rest = _strip_leading_prefixes(rest, _SUBJECT_FILLERS)
+    return "我" + rest
+
+
+def _is_usable_value(value: str) -> bool:
+    if not value or value in _VALUE_STOPWORDS:
+        return False
+    if value.startswith(_VALUE_BLOCKED_PREFIXES):
+        return False
+    return True
+
+
+def _is_question_clause(text: str) -> bool:
+    return bool(_QUESTION_TAIL_RE.search(text) or _QUESTION_WORD_RE.search(text))
+
+
+def _match_clause(clause: str) -> tuple[bool, list[tuple[str, str]]]:
+    """返回 (结构上是否命中任一模式, 过滤后的有效事实)。"""
+    matched = False
+    results = []
+    for slot, pattern in _PATTERNS:
+        match = pattern.match(clause)
+        if not match:
+            continue
+        matched = True
+        value = _clean_value(match.group(1))
+        if not _is_usable_value(value):
+            continue
+        if slot == "pet" and _PET_MEASURE_ONLY_RE.fullmatch(value):
+            continue
+        results.append((slot, value))
+    return matched, results
+
+
+def _extract_facts(message: str) -> list[tuple[str, str]]:
+    """
+    从一条用户消息里提取事实。
+
+    Returns:
+        [(slot, value), ...]，按消息中的出现顺序返回
+    """
+    found = []
+    subject_is_user = False
+
+    for raw_clause in _CLAUSE_SPLIT_RE.split(message or ""):
+        clause = (raw_clause or "").strip()
+        if not clause:
+            continue
+
+        # 转折后的第二个分句可能没有主语；先保留前一个主语的状态。
+        clause = _strip_leading_prefixes(clause, _CONTRAST_PREFIXES)
+        if not clause:
+            continue
+
+        has_past = any(marker in clause for marker in _PAST_TIME_MARKERS)
+        has_future = any(marker in clause for marker in _FUTURE_TIME_MARKERS)
+        has_uncertain = any(marker in clause for marker in _UNCERTAIN_MARKERS)
+
+        # 现在/目前/以前/以后等可以直接放在句首；去掉后再看真正的谓语。
+        clause = _strip_leading_prefixes(clause, _LEADING_TIME_MARKERS)
+        clause = _strip_leading_prefixes(clause, _CONTRAST_PREFIXES)
+        if not clause:
+            continue
+
+        if _is_question_clause(clause):
+            subject_is_user = False
+            continue
+
+        if clause.startswith(_OTHER_SUBJECT_PREFIXES):
+            subject_is_user = False
+            continue
+
+        if clause.startswith("我"):
+            candidate = _normalize_user_clause(clause)
+            matched, matches = _match_clause(candidate)
+            if not matched:
+                subject_is_user = False
+                continue
+            subject_is_user = True
+        else:
+            # 只有前一个分句的主语是用户、且本分句确实命中一个已知句式时，
+            # 才继承主语；这样可支持“我叫小明，今年19岁”，又不会把
+            # “小明喜欢跑步，也喜欢游泳”误记到用户头上。
+            if not subject_is_user:
+                continue
+            candidate = _normalize_user_clause("我" + clause)
+            matched, matches = _match_clause(candidate)
+            if not matched:
+                subject_is_user = False
+                continue
+
+        if has_past or has_uncertain:
+            continue
+        if has_future:
+            matches = [(slot, value) for slot, value in matches if slot == "goal"]
+        found.extend(matches)
+
+    return found
+
+
+class MemoryManager:
+    """
+    记忆管理器，对外接口与旧版保持一致：
+        store / retrieve / get_all_memories / delete_memory / clear_memories
+    """
+
+    MAX_FACTS_PER_USER = 200
+
+    def __init__(self, data_dir: Optional[str] = None, enable_mem0: Optional[bool] = None):
+        # None 表示读取环境变量；未显式开启时保持仅结构化事实层。
+        if enable_mem0 is None:
+            enable_mem0 = _env_flag("XIAOXING_ENABLE_MEM0", False)
+        self._mem0_requested = bool(enable_mem0)
+        self._data_dir = data_dir or os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+        os.makedirs(self._data_dir, exist_ok=True)
+        self._store_path = os.path.join(self._data_dir, "memory_facts.json")
+        self._lock = threading.RLock()
+
+        # 结构化事实层：{user_id: [ {id, slot, value, raw, ts}, ... ]}
+        self._users: dict[str, list[dict]] = {}
+        self._load()
+
+        # 语义层（可选）
+        self._mem0 = None
+        self._mem0_error = ""
+        if self._mem0_requested:
+            if _MEM0_AVAILABLE:
+                self._mem0 = self._build_mem0()
+            else:
+                self._mem0_error = "未安装 mem0ai；请先安装 requirements-mem0.txt"
+
+    # ---------- 初始化 ----------
+
+    def _build_mem0(self):
+        """构建 mem0 实例，失败就返回 None，不影响事实层"""
+        try:
+            config = {
+                "vector_store": {
+                    "provider": "chroma",
+                    "config": {
+                        "collection_name": "chatbot_memory",
+                        "path": os.path.join(self._data_dir, "chroma_db"),
+                    },
+                },
+                "llm": {
+                    "provider": "openai",
+                    "config": {
+                        "model": "deepseek-chat",
+                        "api_key": os.getenv("DEEPSEEK_API_KEY", ""),
+                        "openai_base_url": os.getenv("DEEPSEEK_BASE_URL", "").strip() or "https://api.deepseek.com",
+                        "temperature": 0.1,
+                    },
+                },
+                "embedder": {
+                    "provider": "huggingface",
+                    "config": {"model": "multi-qa-MiniLM-L6-cos-v1"},
+                },
+                "version": "v1.1",
+            }
+            instance = _Mem0Memory.from_config(config)
+            print("[OK] Mem0 语义记忆层已启用", flush=True)
+            return instance
+        except Exception as e:
+            self._mem0_error = str(e)
+            print(f"[WARN] Mem0 初始化失败，仅使用结构化事实层: {e}", flush=True)
+            return None
+
+    # ---------- 属性 ----------
+
+    @property
+    def is_available(self) -> bool:
+        """事实层永远可用，所以恒为 True"""
+        return True
+
+    @property
+    def mode(self) -> str:
+        """当前记忆模式：fact（仅结构化） / mem0（结构化 + 语义）"""
+        return "mem0" if self._mem0 is not None else "fact"
+
+    @property
+    def mem0_installed(self) -> bool:
+        """mem0ai 这个包本身装没装（与是否初始化成功是两件事）"""
+        return _MEM0_AVAILABLE
+
+    @property
+    def mem0_requested(self) -> bool:
+        """本次是否显式请求启用 Mem0 语义层"""
+        return self._mem0_requested
+
+    @property
+    def mem0_error(self) -> str:
+        """如果装了 mem0ai 但初始化失败，这里是失败原因"""
+        return self._mem0_error
+
+    # ---------- 持久化 ----------
+
+    def _load(self):
+        if not os.path.exists(self._store_path):
+            return
+        try:
+            with open(self._store_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            users = data.get("users", {})
+            if isinstance(users, dict):
+                self._users = {
+                    uid: [item for item in items if isinstance(item, dict) and item.get("value")]
+                    for uid, items in users.items()
+                }
+        except Exception as e:
+            # 文件损坏：备份后从空开始，不让整个后端启动失败
+            print(f"[WARN] 记忆文件损坏，已备份并重置: {e}")
+            try:
+                os.replace(self._store_path, self._store_path + f".broken.{int(time.time())}")
+            except Exception:
+                pass
+            self._users = {}
+
+    def _save(self):
+        payload = {"version": 1, "users": self._users}
+        tmp = self._store_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self._store_path)
+
+    # ---------- 单值事实（系统/地点） ----------
+
+    def get_slot_value(self, user_id: str, slot: str) -> Optional[str]:
+        """返回指定槽位最新的一条值；没有则返回 None。"""
+        with self._lock:
+            facts = list(self._users.get(user_id, []))
+        matches = [f for f in facts if f.get("slot") == slot]
+        if not matches:
+            return None
+        latest = max(matches, key=lambda f: f.get("ts", 0))
+        return latest.get("value")
+
+    def set_single_fact(self, user_id: str, slot: str, value: str, raw: str = "") -> bool:
+        """
+        直接写入一个单值事实。
+
+        用于不由用户消息句式产生的事实：
+          - year：由后端每年自动维护当前年份
+          - location / hometown：用户上一轮只回答“西安”时，由对话上下文补记
+        """
+        if slot not in SINGLE_VALUE_SLOTS:
+            raise ValueError(f"{slot} 不是单值槽位")
+        value = _clean_value(value)
+        if not value:
+            return False
+
+        with self._lock:
+            facts = self._users.setdefault(user_id, [])
+            current = next((f for f in facts if f["slot"] == slot), None)
+            if current and current.get("value") == value:
+                return False
+
+            facts = [f for f in facts if f["slot"] != slot]
+            facts.append({
+                "id": uuid.uuid4().hex[:12],
+                "slot": slot,
+                "value": value,
+                "raw": raw or value,
+                "ts": time.time(),
+            })
+            self._users[user_id] = facts
+            self._save()
+            return True
+
+    def remember_location_from_text(self, user_id: str, text: str) -> bool:
+        """从当前用户消息中同步提取地点，供本轮天气查询立即使用。"""
+        locations = [value for slot, value in _extract_facts(text) if slot == "location"]
+        if not locations:
+            return False
+        return self.set_single_fact(user_id, "location", locations[-1], raw=text)
+
+    def remember_places_from_text(self, user_id: str, text: str) -> bool:
+        """同步提取现居地和老家，供本轮对答立即使用。"""
+        facts = _extract_facts(text)
+        changed = False
+        for slot in ("location", "hometown"):
+            values = [value for fact_slot, value in facts if fact_slot == slot]
+            if values:
+                changed = self.set_single_fact(user_id, slot, values[-1], raw=text) or changed
+        return changed
+
+    # ---------- 写入 ----------
+
+    def store_facts(self, user_id: str, messages: list[dict]) -> dict:
+        """只处理结构化事实层，供对话结束时同步落盘。"""
+        added = 0
+        changed = False
+        with self._lock:
+            facts = self._users.setdefault(user_id, [])
+
+            for msg in messages or []:
+                if msg.get("role") != "user":
+                    continue
+                content = msg.get("content") or ""
+                for slot, value in _extract_facts(content):
+                    # “喜欢跑步”和“不喜欢跑步”互斥：只对完全相同的值做纠正。
+                    opposite = _SLOT_OPPOSITES.get(slot)
+                    if opposite:
+                        before = len(facts)
+                        facts = [
+                            f for f in facts
+                            if not (f["slot"] == opposite and f["value"] == value)
+                        ]
+                        if len(facts) != before:
+                            changed = True
+
+                    if any(f["slot"] == slot and f["value"] == value for f in facts):
+                        continue
+
+                    # 单值槽位覆盖旧值；多值槽位只追加，不清空其他兴趣。
+                    if slot in SINGLE_VALUE_SLOTS:
+                        before = len(facts)
+                        facts = [f for f in facts if f["slot"] != slot]
+                        if len(facts) != before:
+                            changed = True
+
+                    facts.append({
+                        "id": uuid.uuid4().hex[:12],
+                        "slot": slot,
+                        "value": value,
+                        "raw": content,
+                        "ts": time.time(),
+                    })
+                    added += 1
+                    changed = True
+
+            if len(facts) > self.MAX_FACTS_PER_USER:
+                facts = sorted(facts, key=lambda f: f.get("ts", 0))[-self.MAX_FACTS_PER_USER:]
+            self._users[user_id] = facts
+            if changed:
+                self._save()
+
+        return {"status": "ok", "memories_added": added}
+
+    def store_semantic(self, user_id: str, messages: list[dict]) -> dict:
+        """只写入可选的 Mem0 语义层；未启用时直接跳过。"""
+        if self._mem0 is None:
+            return {"status": "skipped", "memories_added": 0}
+        try:
+            self._mem0.add(messages=messages, user_id=user_id)
+        except Exception as e:
+            print(f"[WARN] Mem0 写入失败（事实层已保存）: {e}")
+            return {"status": "error", "memories_added": 0}
+        return {"status": "ok", "memories_added": 0}
+
+    def store(self, user_id: str, messages: list[dict]) -> dict:
+        """兼容入口：写入结构化事实后，再尝试写入 Mem0 语义层。"""
+        result = self.store_facts(user_id, messages)
+        self.store_semantic(user_id, messages)
+        return result
+
+    # ---------- 检索 ----------
+
+    def retrieve(self, user_id: str, query: str, limit: int = 10) -> list[str]:
+        """按相关度返回记忆文本"""
+        with self._lock:
+            facts = list(self._users.get(user_id, []))
+
+        qb = _bigrams(query)
+        scored = []
+        for fact in facts:
+            # raw 是整条原始消息，只保留作溯源，不参与主检索；
+            # 否则同一句中的名字/城市/兴趣会互相污染召回。
+            text = f"{SLOT_LABELS.get(fact['slot'], '')}{fact['value']}"
+            score = len(qb & _bigrams(text))
+            if any(hint in (query or "") for hint in _SLOT_QUERY_HINTS.get(fact["slot"], [])):
+                score += 3
+            if fact["value"] and fact["value"] in (query or ""):
+                score += 5
+            if score > 0:
+                scored.append((score, fact.get("ts", 0), fact))
+
+        scored.sort(key=lambda item: (-item[0], -item[1]))
+        results = [
+            f"{SLOT_LABELS.get(f['slot'], '信息')}：{f['value']}"
+            for _, _, f in scored[:limit]
+        ]
+
+        # 语义层补充（去重后拼在后面）
+        if self._mem0 is not None:
+            try:
+                raw = self._mem0.search(query=query, user_id=user_id, limit=limit)
+                for item in raw.get("results", []):
+                    memory = (item.get("memory") or "").strip()
+                    if memory and memory not in results:
+                        results.append(memory)
+            except Exception as e:
+                print(f"[WARN] Mem0 检索失败（已用事实层结果）: {e}")
+
+        return results[:limit]
+
+    # ---------- 管理 ----------
+
+    def get_all_memories(self, user_id: str) -> list[dict]:
+        with self._lock:
+            facts = list(self._users.get(user_id, []))
+
+        items = [
+            {
+                "id": f["id"],
+                "memory": f"{SLOT_LABELS.get(f['slot'], '信息')}：{f['value']}",
+                "slot": f["slot"],
+                "source": "fact",
+            }
+            for f in sorted(facts, key=lambda x: x.get("ts", 0))
+        ]
+
+        if self._mem0 is not None:
+            try:
+                raw = self._mem0.get_all(user_id=user_id)
+                for item in raw.get("results", []):
+                    memory = (item.get("memory") or "").strip()
+                    if memory and all(memory != it["memory"] for it in items):
+                        items.append({
+                            "id": str(item.get("id", "")),
+                            "memory": memory,
+                            "slot": "other",
+                            "source": "mem0",
+                        })
+            except Exception as e:
+                print(f"[WARN] Mem0 读取失败（已用事实层结果）: {e}")
+
+        return items
+
+    def delete_memory(self, user_id: str, memory_id: str) -> dict:
+        with self._lock:
+            facts = self._users.get(user_id, [])
+            remaining = [f for f in facts if f["id"] != memory_id]
+            if len(remaining) == len(facts):
+                # 事实层没有，可能是 mem0 的条目
+                if self._mem0 is not None:
+                    try:
+                        self._mem0.delete(memory_id=memory_id)
+                        return {"status": "ok"}
+                    except Exception as e:
+                        return {"status": "error", "message": str(e)}
+                return {"status": "error", "message": "没有找到这条记忆"}
+            self._users[user_id] = remaining
+            self._save()
+        return {"status": "ok"}
+
+    def clear_memories(self, user_id: str) -> dict:
+        with self._lock:
+            self._users.pop(user_id, None)
+            self._save()
+
+        if self._mem0 is not None:
+            try:
+                self._mem0.delete_all(user_id=user_id)
+            except Exception as e:
+                print(f"[WARN] Mem0 清空失败（事实层已清空）: {e}")
+        return {"status": "ok", "message": "记忆已清空"}

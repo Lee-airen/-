@@ -1,0 +1,92 @@
+"""
+对话历史持久化存储
+
+与记忆模块严格分离：
+  histories.json     —— 原文流水（短期上下文，喂给模型的窗口来源）
+  memory_facts.json  —— 提炼后的事实（长期记忆）
+
+写入采用 临时文件 + fsync + os.replace 原子替换，中途崩溃不会写坏原文件。
+"""
+
+import json
+import os
+import threading
+import time
+
+
+class HistoryStore:
+    FILE_NAME = "histories.json"
+
+    def __init__(self, data_dir: str = None, max_records: int = 500):
+        self._data_dir = data_dir or os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "data"
+        )
+        os.makedirs(self._data_dir, exist_ok=True)
+        self._path = os.path.join(self._data_dir, self.FILE_NAME)
+        self._max_records = max_records
+        self._lock = threading.RLock()
+        self._users: dict[str, list[dict]] = {}
+        self._load()
+
+    # ---------- 内部 ----------
+
+    def _load(self):
+        if not os.path.exists(self._path):
+            return
+        try:
+            with open(self._path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            users = data.get("users", {})
+            if isinstance(users, dict):
+                self._users = {
+                    uid: [m for m in items
+                          if isinstance(m, dict) and m.get("role") is not None]
+                    for uid, items in users.items()
+                }
+        except Exception as e:
+            # 文件损坏：备份后从空开始，不阻断后端启动
+            print(f"[WARN] 对话历史文件损坏，已备份并重置: {e}", flush=True)
+            try:
+                os.replace(self._path, f"{self._path}.broken.{int(time.time())}")
+            except Exception:
+                pass
+            self._users = {}
+
+    def _save(self):
+        payload = {"version": 1, "users": self._users}
+        tmp = self._path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self._path)
+
+    # ---------- 对外 ----------
+
+    def load(self, user_id: str) -> list[dict]:
+        """返回该用户的完整历史（浅拷贝，调用方改动不影响存储）"""
+        with self._lock:
+            return [dict(m) for m in self._users.get(user_id, [])]
+
+    def append(self, user_id: str, role: str, content: str):
+        """追加一条消息并落盘；超过上限只淘汰最旧的。返回这条消息的 ts。"""
+        with self._lock:
+            items = self._users.setdefault(user_id, [])
+            ts = time.time()
+            # 摘要按时间戳切片；保证同一用户的消息时间戳严格递增。
+            if items and ts <= items[-1].get("ts", 0):
+                ts = items[-1].get("ts", 0) + 1e-6
+            items.append({"role": role, "content": content, "ts": ts})
+            if len(items) > self._max_records:
+                del items[:len(items) - self._max_records]
+            self._save()
+            return ts
+
+    def clear(self, user_id: str):
+        with self._lock:
+            self._users.pop(user_id, None)
+            self._save()
+
+    def count(self, user_id: str) -> int:
+        with self._lock:
+            return len(self._users.get(user_id, []))

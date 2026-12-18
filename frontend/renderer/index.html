@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>小星 - AI 聊天</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <!-- 星夜背景层：不接收鼠标事件，不参与交互 -->
+  <div id="starry-backdrop" aria-hidden="true"></div>
+
+  <!-- 自定义标题栏 -->
+  <header id="titlebar">
+    <div id="titlebar-title">
+      <span class="brand-avatar avatar-badge" aria-hidden="true">
+        <img class="avatar-img" src="assets/xiaoxing-avatar.png" alt="" draggable="false">
+        <span class="avatar-fallback"></span>
+      </span>
+      <span class="brand-name">小星</span>
+    </div>
+    <div id="titlebar-buttons">
+      <button type="button" id="btn-avatar-toggle" class="icon-btn" title="收起/展开形象" aria-label="收起或展开小星形象">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6Z"/>
+          <circle cx="12" cy="12" r="2.8"/>
+        </svg>
+      </button>
+      <button type="button" id="btn-memory" class="icon-btn" title="查看记忆" aria-label="查看长期记忆">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <rect x="7" y="7" width="10" height="10" rx="2"/>
+          <path d="M9 3v4M15 3v4M9 17v4M15 17v4M3 9h4M3 15h4M17 9h4M17 15h4"/>
+        </svg>
+      </button>
+      <button type="button" id="btn-clear" class="icon-btn" title="清空对话" aria-label="清空对话">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M4 7h16M9 7V4h6v3M6.5 7l.8 13h9.4l.8-13M10 11v6M14 11v6"/>
+        </svg>
+      </button>
+      <button type="button" id="btn-settings" class="icon-btn" title="设置" aria-label="打开设置">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M4 7h9M17 7h3M4 17h2M11 17h9"/>
+          <circle cx="15" cy="7" r="2"/>
+          <circle cx="9" cy="17" r="2"/>
+        </svg>
+      </button>
+      <span id="btn-status" class="status-indicator" role="status" aria-live="polite" aria-label="连接状态" title="连接状态">
+        <span class="status-dot" aria-hidden="true"></span>
+      </span>
+    </div>
+  </header>
+
+  <!-- 心情徽章独立状态条：始终可见，不依赖形象区展开状态 -->
+  <div id="mood-strip" aria-live="polite">
+    <span id="mood-badge" class="mood-badge">心情 · 平静</span>
+  </div>
+
+  <!-- 记忆面板（默认隐藏） -->
+  <section id="memory-panel" class="hidden" aria-label="长期记忆">
+    <div id="memory-header">
+      <span class="memory-title"><span class="memory-title-mark" aria-hidden="true">✦</span>长期记忆</span>
+      <div class="memory-actions">
+        <button type="button" id="btn-refresh-memory" class="icon-btn small" title="刷新" aria-label="刷新记忆">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M20 11a8 8 0 1 0-2.3 5.7"/>
+            <path d="M20 4v7h-7"/>
+          </svg>
+        </button>
+        <button type="button" id="btn-clear-memory" class="icon-btn small danger" title="清空记忆" aria-label="清空全部记忆">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4 7h16M9 7V4h6v3M6.5 7l.8 13h9.4l.8-13M10 11v6M14 11v6"/>
+          </svg>
+        </button>
+        <button type="button" id="btn-close-memory" class="icon-btn small" title="关闭" aria-label="关闭记忆面板">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M6 6l12 12M18 6L6 18"/>
+          </svg>
+        </button>
+      </div>
+    </div>
+    <div id="memory-status">
+      <span id="memory-mode-badge">结构化记忆</span>
+      <span id="memory-count-badge">0 条</span>
+    </div>
+    <div id="memory-list">
+      <div class="memory-empty">还没有记忆，聊聊天让我记住你吧～</div>
+    </div>
+  </section>
+
+  <!-- 设置面板（默认隐藏） -->
+  <section id="settings-panel" class="hidden" aria-label="设置">
+    <div id="settings-header">
+      <span class="settings-title"><span class="settings-title-mark" aria-hidden="true">✦</span>设置</span>
+      <button type="button" id="btn-close-settings" class="icon-btn small" title="关闭" aria-label="关闭设置面板">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M6 6l12 12M18 6L6 18"/>
+        </svg>
+      </button>
+    </div>
+    <div id="settings-body">
+      <section class="settings-group">
+        <h2 class="settings-group-title">外观</h2>
+        <div class="settings-row">
+          <div class="settings-copy">
+            <div class="settings-label">聊天字号</div>
+            <div class="settings-desc">调整消息气泡和输入框的文字大小</div>
+          </div>
+          <div class="segmented" role="group" aria-label="聊天字号">
+            <button type="button" class="segmented-btn" data-font-size-option="small" aria-pressed="false">小</button>
+            <button type="button" class="segmented-btn" data-font-size-option="medium" aria-pressed="true">中</button>
+            <button type="button" class="segmented-btn" data-font-size-option="large" aria-pressed="false">大</button>
+          </div>
+        </div>
+        <div class="settings-row">
+          <div class="settings-copy">
+            <div class="settings-label">减少动效</div>
+            <div class="settings-desc">减少淡入、脉动和过渡动画</div>
+          </div>
+          <button type="button" class="switch" role="switch" aria-checked="false" aria-label="减少动效" data-toggle-setting="reduced_motion">
+            <span class="switch-thumb"></span>
+          </button>
+        </div>
+        <div class="settings-row">
+          <div class="settings-copy">
+            <div class="settings-label">显示消息头像</div>
+            <div class="settings-desc">在机器人消息旁显示小星头像</div>
+          </div>
+          <button type="button" class="switch" role="switch" aria-checked="true" aria-label="显示消息头像" data-toggle-setting="show_message_avatars">
+            <span class="switch-thumb"></span>
+          </button>
+        </div>
+      </section>
+
+      <section class="settings-group">
+        <h2 class="settings-group-title">对话</h2>
+        <div class="settings-row">
+          <div class="settings-copy">
+            <label class="settings-label" for="setting-send-key">发送方式</label>
+            <div class="settings-desc">选择按 Enter 还是 Ctrl+Enter 发送</div>
+          </div>
+          <select id="setting-send-key" class="settings-select">
+            <option value="enter">Enter 发送</option>
+            <option value="ctrl_enter">Ctrl+Enter 发送</option>
+          </select>
+        </div>
+      </section>
+
+      <section class="settings-group">
+        <h2 class="settings-group-title">形象</h2>
+        <div class="settings-row">
+          <div class="settings-copy">
+            <div class="settings-label">显示右上角形象</div>
+            <div class="settings-desc">与顶部形象开关保持同步</div>
+          </div>
+          <button type="button" class="switch" role="switch" aria-checked="true" aria-label="显示右上角形象" data-toggle-setting="show_avatar_stage">
+            <span class="switch-thumb"></span>
+          </button>
+        </div>
+      </section>
+
+      <div id="settings-status" class="settings-status" role="status" aria-live="polite"></div>
+      <div class="settings-note">设置保存在本机，重启后仍会保留。</div>
+    </div>
+  </section>
+
+  <!-- 小星形象舞台（Live2D / 立绘兜底） -->
+  <div id="avatar-stage" class="avatar-stage">
+    <div id="avatar-inner" class="avatar-inner" data-phase="idle">
+      <div id="avatar-glow" class="avatar-glow"></div>
+      <canvas id="avatar-canvas" class="avatar-canvas hidden"></canvas>
+      <img id="avatar-portrait" class="avatar-portrait" alt="小星" draggable="false">
+      <div id="avatar-status" class="avatar-status">待机</div>
+    </div>
+  </div>
+
+  <!-- 聊天主区域 -->
+  <main id="chat-container">
+    <div id="messages">
+      <!-- 消息会动态插入到这里 -->
+    </div>
+  </main>
+
+  <!-- 输入区域 -->
+  <footer id="input-area">
+    <div id="input-wrapper">
+      <textarea
+        id="message-input"
+        placeholder="发消息给小星…"
+        rows="1"
+        maxlength="2000"
+        aria-label="输入消息"
+      ></textarea>
+      <button type="button" id="send-btn" title="发送" aria-label="发送消息">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M22 2L11 13M22 2L15 22L11 13M22 2L2 9L11 13"/>
+        </svg>
+      </button>
+    </div>
+    <div id="input-hint">按 Enter 发送，Shift+Enter 换行</div>
+  </footer>
+
+  <script src="live2d.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

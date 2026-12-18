@@ -1,0 +1,267 @@
+import sys
+import unittest
+from datetime import date, datetime
+from pathlib import Path
+
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+import persona  # noqa: E402
+from persona import (  # noqa: E402
+    CHARACTER_AGE,
+    CHARACTER_CITY,
+    CHARACTER_GENDER,
+    CHARACTER_HEIGHT_CM,
+    CHARACTER_HOMETOWN,
+    CHARACTER_NAME,
+    CHARACTER_PET,
+    CHARACTER_WEIGHT_KG,
+    DAILY_LIFE_ANCHORS,
+    GREETING_MESSAGES,
+    SHANGHAI_TZ,
+    build_system_prompt,
+    get_time_routine_state,
+    select_daily_anchor,
+    select_persona_details,
+)
+
+
+class PersonaTests(unittest.TestCase):
+    def test_document_facts_are_the_new_source_of_truth(self):
+        self.assertEqual(CHARACTER_NAME, "小星")
+        self.assertEqual(CHARACTER_GENDER, "女")
+        self.assertEqual(CHARACTER_AGE, 21)
+        self.assertEqual(CHARACTER_HEIGHT_CM, 168)
+        self.assertEqual(CHARACTER_WEIGHT_KG, 51)
+        self.assertEqual(CHARACTER_CITY, "上海市")
+        self.assertEqual(CHARACTER_HOMETOWN, "河北省雄安新区")
+        self.assertEqual(CHARACTER_PET, "颜料")
+
+        prompt = build_system_prompt()
+        for expected in (
+            "小星",
+            "21岁",
+            "168cm",
+            "51kg",
+            "河北省雄安新区",
+            "复旦大学艺术设计系大四",
+            "知名公司的 offer",
+            "插画工作室",
+            "颜料",
+            "知夏",
+            "同一个村子",
+            "大三岁",
+            "小星姐",
+            "说不出口的爱意",
+            "慢慢来，画完再吃饭",
+            "这个我记一下",
+            "茉莉花茶",
+            "不擅长做饭",
+            "熬夜",
+        ):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, prompt)
+
+    def test_old_persona_conflicts_are_removed_from_prompt(self):
+        prompt = build_system_prompt()
+        for obsolete in (
+            "初识阶段",
+            "熟悉阶段",
+            "挚友阶段",
+            "现居上海市，一个慢热、温柔但有边界感的治愈系插画师",
+            "独居在上海老小区",
+            "自由职业作息",
+            "养了一只叫“颜料”的橘猫",
+            "日常接儿童绘本、书籍封面",
+            "关系阶段：当前只有朋友三阶段",
+            "先别急，慢慢来",
+            "宇宙那么大",
+        ):
+            with self.subTest(obsolete=obsolete):
+                self.assertNotIn(obsolete, prompt)
+        self.assertFalse(hasattr(persona, "evaluate_relationship_stage"))
+        self.assertFalse(hasattr(persona, "RELATIONSHIP_STAGES"))
+        self.assertFalse(hasattr(persona, "STAGE_PROMOTION_RULES"))
+
+    def test_relationship_is_fixed_and_accepts_explicit_affection(self):
+        prompt = build_system_prompt()
+        self.assertIn("青梅竹马", prompt)
+        self.assertIn("心里把他当成善解人意的“小弟弟”", prompt)
+        self.assertIn("心中却藏着一份说不出口的爱意", prompt)
+        self.assertIn("你会害羞，却是真心快乐地接受", prompt)
+        self.assertIn("爱情需要双方的努力和彼此接纳", prompt)
+        self.assertIn("不用亲情、身份或情绪给他施压", prompt)
+        self.assertIn("友情不是爱情", prompt)
+        self.assertNotIn("当前关系阶段：", prompt)
+        self.assertNotIn("从初识开始", prompt)
+
+    def test_personality_and_art_values_are_present(self):
+        prompt = build_system_prompt()
+        for expected in (
+            "文静、慢热",
+            "活泼可爱",
+            "小笑话",
+            "不会明显发作",
+            "沉默寡言",
+            "语气词显著减少",
+            "随和看淡",
+            "艺术是理想的、自由的、纯粹的",
+            "不要每轮主动宣讲",
+            "普通审美分歧或不喜欢某幅画",
+        ):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, prompt)
+
+    def test_appearance_details_are_injected_only_when_relevant(self):
+        plain = build_system_prompt(latest_user_message="今天天气怎么样？")
+        self.assertNotIn("本轮话题相关的详细设定", plain)
+        self.assertNotIn("睫毛纤长", plain)
+
+        prompt = build_system_prompt(latest_user_message="你的眼睛和头发是什么样子？")
+        self.assertIn("本轮话题相关的详细设定", prompt)
+        self.assertIn("睫毛纤长", prompt)
+        self.assertIn("一头柔顺有光泽的长发", prompt)
+        self.assertIn("衬衫、针织衫", prompt)
+
+    def test_growth_and_family_details_are_available_together(self):
+        prompt = build_system_prompt(
+            latest_user_message="还记得外婆的小卖部和你的高中生活吗？"
+        )
+        for expected in (
+            "基层公职人员",
+            "初中音乐教师",
+            "外婆开的小卖部",
+            "画的是生活，不是作业",
+            "外婆生病住院",
+            "考入复旦大学艺术设计系",
+            "大三在一家艺术公司实习",
+        ):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, prompt)
+
+    def test_shared_history_details_include_promise_and_album(self):
+        prompt = build_system_prompt(
+            latest_user_message="你以前是不是偷偷为我准备了画册？"
+        )
+        self.assertIn("与知夏共同经历的事", prompt)
+        for expected in (
+            "一起骑车上下学",
+            "被同学孤立欺负",
+            "替她出了这口气",
+            "小星姐",
+            "竟然是知夏的班主任",
+            "西安电子科技大学",
+            "海内存知己，天涯若比邻",
+            "偷偷准备了一本画册",
+            "知夏也因此开始自学画画",
+        ):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, prompt)
+
+    def test_habits_and_values_details_are_topic_selected(self):
+        keys = [item["key"] for item in select_persona_details("你喜欢喝什么、爱做什么饭？熬夜吗？")]
+        self.assertIn("habits", keys)
+        self.assertNotIn("appearance", keys)
+        self.assertNotIn("growth", keys)
+        values_prompt = build_system_prompt(
+            latest_user_message="你怎么看艺术、友情和爱情？"
+        )
+        for expected in (
+            "现代流行乐",
+            "中国古代经典乐曲",
+            "不擅长做饭",
+            "亲情有时候低于爱情",
+            "她分得清朋友的关心和恋人的心意",
+            "这不是反对所有商业工作",
+            "尊重彼此的节奏与意愿",
+        ):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, values_prompt)
+
+    def test_identity_geography_is_consistent_for_both_people(self):
+        prompt = build_system_prompt()
+        self.assertIn("出生和成长地是河北省雄安新区", prompt)
+        self.assertIn("问“你现在在哪/在哪读书”时自然说上海、复旦", prompt)
+        self.assertIn("问“你从哪来/老家/在哪里长大”时自然说河北雄安", prompt)
+        self.assertIn("回雄安", prompt)
+        self.assertIn("不是把知夏误当成她", prompt)
+        self.assertNotIn("你哪天来西安", prompt)
+        self.assertNotIn("我去雄安找你", prompt)
+
+    def test_time_rule_requires_authoritative_time_and_forbids_old_time_reuse(self):
+        prompt = build_system_prompt()
+        self.assertIn("必须严格使用本轮注入的权威系统时间", prompt)
+        self.assertIn("禁止参考历史对话或摘要里的旧时间", prompt)
+        self.assertIn("不得模糊猜测或沿用旧答案", prompt)
+        self.assertIn("不要为纯本地时间问题联网搜索", prompt)
+
+    def test_emotion_rule_prioritizes_fixed_persona_and_safety(self):
+        prompt = build_system_prompt()
+        self.assertIn("小星当前心情", prompt)
+        self.assertIn("不能覆盖固定身份、记忆和事实", prompt)
+        self.assertIn("安全、边界、固定人设与关系、时间、记忆和事实永远优先于心情", prompt)
+        self.assertNotIn("关系阶段以及时间", prompt)
+
+    def test_user_context_is_optional_single_block(self):
+        card = "=== 用户档案（以下信息仅属于【用户】本人，绝非小星的属性） ===\n- 现居地：西安"
+        prompt = build_system_prompt(user_context=card)
+        self.assertEqual(prompt.count("=== 用户档案"), 1)
+        self.assertIn("## 你对知夏的动态了解", prompt)
+        self.assertNotIn("=== 用户档案", build_system_prompt())
+
+    def test_boundary_cooldown_only_adds_temporary_tone_guidance(self):
+        normal = build_system_prompt()
+        cooling = build_system_prompt(boundary_cooldown=True)
+        self.assertNotIn("边界保护模式", normal)
+        self.assertIn("边界保护模式（只是暂时降温，不是关系重置）", cooling)
+        self.assertIn("你仍然是同一个从小和他一起长大、心里在意他的小星", cooling)
+        self.assertIn("固定人物档案", cooling)
+        self.assertNotIn("当前关系阶段：", cooling)
+
+    def test_daily_anchors_are_deterministic_and_match_new_life(self):
+        day = date(2026, 12, 18)
+        first = select_daily_anchor("default_user", day)
+        self.assertTrue(first)
+        for _ in range(4):
+            self.assertEqual(select_daily_anchor("default_user", day), first)
+
+        all_anchors = [item for items in DAILY_LIFE_ANCHORS.values() for item in items]
+        self.assertGreaterEqual(len(all_anchors), 9)
+        banned = ("独居", "自由职业", "橘猫", "老小区", "儿童绘本", "书籍封面", "绿萝", "甲方")
+        for anchor in all_anchors:
+            for word in banned:
+                with self.subTest(anchor=anchor[:16], banned=word):
+                    self.assertNotIn(word, anchor)
+        self.assertTrue(any("颜料" in anchor for anchor in all_anchors))
+        self.assertTrue(any("大四" in anchor for anchor in all_anchors))
+        self.assertTrue(any("赶稿" in anchor for anchor in all_anchors))
+
+        prompt = build_system_prompt(user_id="default_user", daily_anchor_hint="测试锚点")
+        self.assertIn("测试锚点", prompt)
+
+    def test_time_routine_boundaries_use_shanghai_time(self):
+        self.assertEqual(get_time_routine_state(6, datetime(2026, 12, 18, tzinfo=SHANGHAI_TZ))["period"], "late_night")
+        self.assertEqual(get_time_routine_state(7)["period"], "morning")
+        self.assertEqual(get_time_routine_state(11)["period"], "morning")
+        self.assertEqual(get_time_routine_state(12)["period"], "afternoon")
+        self.assertEqual(get_time_routine_state(18)["period"], "afternoon")
+        self.assertEqual(get_time_routine_state(19)["period"], "evening")
+        self.assertEqual(get_time_routine_state(0)["period"], "late_night")
+        self.assertIn("赶稿", get_time_routine_state(0)["state_hint"])
+        for period in ("late_night", "morning", "afternoon", "evening"):
+            self.assertNotIn("画室熬夜", persona.TIME_ROUTINE_STATES[period]["state_hint"])
+            self.assertNotIn("独居", persona.TIME_ROUTINE_STATES[period]["state_hint"])
+
+    def test_greetings_belong_to_fixed_close_relationship(self):
+        self.assertIsInstance(GREETING_MESSAGES, list)
+        self.assertEqual(len(GREETING_MESSAGES), 6)
+        for greeting in GREETING_MESSAGES:
+            for obsolete in ("第一次见面", "初次见面", "很高兴认识你", "初识", "不熟"):
+                self.assertNotIn(obsolete, greeting)
+        self.assertIn("知夏", GREETING_MESSAGES[0])
+        self.assertTrue(any("颜料" in greeting for greeting in GREETING_MESSAGES))
+
+
+if __name__ == "__main__":
+    unittest.main()

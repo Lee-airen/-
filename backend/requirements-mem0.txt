@@ -1,0 +1,7 @@
+# 可选的 Mem0 语义记忆依赖
+# 安装：pip install -r requirements-mem0.txt
+# 然后在 .env 中设置 XIAOXING_ENABLE_MEM0=1 并重启后端
+-r requirements.txt
+mem0ai>=0.1.0
+chromadb>=0.4.0
+sentence-transformers>=2.2.0

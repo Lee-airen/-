@@ -1,0 +1,842 @@
+/**
+ * 前端逻辑 - 对话 + 记忆面板
+ */
+
+const DEFAULT_SETTINGS = Object.freeze({
+  font_size: 'medium',
+  reduced_motion: false,
+  show_message_avatars: true,
+  send_key: 'enter',
+  show_avatar_stage: true,
+});
+
+const MOOD_LABELS = Object.freeze({
+  calm: '平静',
+  happy: '开心',
+  gentle: '温柔',
+  playful: '俏皮',
+  shy: '害羞',
+  worried: '担心',
+  tired: '疲惫',
+  upset: '生气',
+});
+
+// ===== 状态管理 =====
+const state = {
+  userId: 'default_user',
+  isSending: false,
+  messageCount: 0,
+  memoryPanelOpen: false,
+  memoryEnabled: false,
+  settingsPanelOpen: false,
+  settings: { ...DEFAULT_SETTINGS },
+
+  // ===== 流式对话 =====
+  requestId: 0,           // 自增序号，用于把事件匹配到对应请求
+  activeRequestId: null,  // 当前正在进行的那一次（无进行中则为 null）
+  streaming: null,        // { messageDiv, bubble, textNode }
+  fullText: '',           // 本次已接收的完整回复
+  unsubStream: null,      // 取消事件订阅的函数
+};
+
+// ===== DOM 元素 =====
+const elements = {
+  messages: document.getElementById('messages'),
+  chatContainer: document.getElementById('chat-container'),
+  input: document.getElementById('message-input'),
+  sendBtn: document.getElementById('send-btn'),
+  btnClear: document.getElementById('btn-clear'),
+  btnStatus: document.getElementById('btn-status'),
+  btnMemory: document.getElementById('btn-memory'),
+  btnSettings: document.getElementById('btn-settings'),
+  btnAvatarToggle: document.getElementById('btn-avatar-toggle'),
+  inputHint: document.getElementById('input-hint'),
+  moodBadge: document.getElementById('mood-badge'),
+  // 记忆面板
+  memoryPanel: document.getElementById('memory-panel'),
+  memoryList: document.getElementById('memory-list'),
+  memoryModeBadge: document.getElementById('memory-mode-badge'),
+  memoryCountBadge: document.getElementById('memory-count-badge'),
+  btnCloseMemory: document.getElementById('btn-close-memory'),
+  btnRefreshMemory: document.getElementById('btn-refresh-memory'),
+  btnClearMemory: document.getElementById('btn-clear-memory'),
+  // 设置面板
+  settingsPanel: document.getElementById('settings-panel'),
+  btnCloseSettings: document.getElementById('btn-close-settings'),
+  settingsStatus: document.getElementById('settings-status'),
+};
+
+// ===== 工具函数 =====
+
+function getTimeStr() {
+  return new Date().toLocaleTimeString('zh-CN', {
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+// 历史消息使用后端保存的时间戳，避免重启后全部显示成“现在”
+function getTimeFromTs(ts) {
+  if (typeof ts !== 'number' || !Number.isFinite(ts)) return getTimeStr();
+  const date = new Date(ts * 1000);
+  if (Number.isNaN(date.getTime())) return getTimeStr();
+
+  const now = new Date();
+  const sameDay =
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate();
+  const hh = String(date.getHours()).padStart(2, '0');
+  const mm = String(date.getMinutes()).padStart(2, '0');
+  if (sameDay) return `${hh}:${mm}`;
+  return `${date.getMonth() + 1}月${date.getDate()}日 ${hh}:${mm}`;
+}
+
+function normalizeSettings(raw) {
+  const settings = { ...DEFAULT_SETTINGS };
+  if (!raw || typeof raw !== 'object') return settings;
+  if (['small', 'medium', 'large'].includes(raw.font_size)) {
+    settings.font_size = raw.font_size;
+  }
+  if (['enter', 'ctrl_enter'].includes(raw.send_key)) {
+    settings.send_key = raw.send_key;
+  }
+  ['reduced_motion', 'show_message_avatars', 'show_avatar_stage'].forEach((key) => {
+    if (typeof raw[key] === 'boolean') settings[key] = raw[key];
+  });
+  return settings;
+}
+
+function applySettings(settings) {
+  if (settings) state.settings = normalizeSettings(settings);
+  const current = state.settings;
+
+  document.body.dataset.fontSize = current.font_size;
+  document.body.classList.toggle('reduce-motion', current.reduced_motion);
+  document.body.classList.toggle('hide-message-avatars', !current.show_message_avatars);
+
+  const avatarStage = document.getElementById('avatar-stage');
+  if (avatarStage) {
+    avatarStage.classList.toggle('collapsed', !current.show_avatar_stage);
+  }
+
+  if (elements.inputHint) {
+    elements.inputHint.textContent = current.send_key === 'ctrl_enter'
+      ? '按 Ctrl+Enter 发送，Enter 换行'
+      : '按 Enter 发送，Shift+Enter 换行';
+  }
+
+  if (elements.btnAvatarToggle) {
+    const label = current.show_avatar_stage ? '收起形象' : '展开形象';
+    elements.btnAvatarToggle.title = label;
+    elements.btnAvatarToggle.setAttribute('aria-label', label);
+  }
+
+  document.querySelectorAll('[data-font-size-option]').forEach((btn) => {
+    const active = btn.dataset.fontSizeOption === current.font_size;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+  });
+  document.querySelectorAll('[data-toggle-setting]').forEach((btn) => {
+    const key = btn.dataset.toggleSetting;
+    btn.setAttribute('aria-checked', current[key] ? 'true' : 'false');
+  });
+  const sendKeySelect = document.getElementById('setting-send-key');
+  if (sendKeySelect) sendKeySelect.value = current.send_key;
+}
+
+function setSettingsStatus(text, kind) {
+  if (!elements.settingsStatus) return;
+  elements.settingsStatus.textContent = text || '';
+  elements.settingsStatus.classList.toggle('is-ok', kind === 'ok');
+  elements.settingsStatus.classList.toggle('is-error', kind === 'error');
+}
+
+async function loadSettings() {
+  if (!window.api || typeof window.api.getSettings !== 'function') {
+    applySettings();
+    return;
+  }
+  try {
+    const result = await window.api.getSettings(state.userId);
+    if (result && result.settings) {
+      state.settings = normalizeSettings(result.settings);
+    }
+  } catch (error) {
+    /* 后端暂时不可用时保留默认设置 */
+  }
+  applySettings();
+}
+
+async function saveSettings(patch) {
+  const previous = { ...state.settings };
+  state.settings = normalizeSettings({ ...state.settings, ...patch });
+  applySettings();
+  setSettingsStatus('正在保存…', '');
+  try {
+    if (!window.api || typeof window.api.updateSettings !== 'function') {
+      throw new Error('当前版本不支持保存设置');
+    }
+    const result = await window.api.updateSettings(state.userId, patch);
+    if (!result || result.error) {
+      throw new Error((result && result.error) || '保存失败');
+    }
+    if (result.settings) state.settings = normalizeSettings(result.settings);
+    applySettings();
+    setSettingsStatus('已保存', 'ok');
+  } catch (error) {
+    state.settings = previous;
+    applySettings();
+    setSettingsStatus(`保存失败：${error.message}`, 'error');
+  }
+  return state.settings;
+}
+
+function applyEmotionMeta(meta) {
+  if (!elements.moodBadge || !meta || !meta.mood) return;
+  const label = meta.mood_label || MOOD_LABELS[meta.mood] || '平静';
+  elements.moodBadge.textContent = `心情 · ${label}`;
+  elements.moodBadge.dataset.mood = meta.mood;
+}
+
+async function loadEmotion() {
+  if (!window.api || typeof window.api.getEmotion !== 'function') return;
+  try {
+    const result = await window.api.getEmotion(state.userId);
+    if (result && !result.error) {
+      applyEmotionMeta(result.emotion || result);
+    }
+  } catch (error) {
+    /* 后端暂时不可用时保留默认徽章 */
+  }
+}
+
+function scrollToBottom() {
+  setTimeout(() => {
+    elements.chatContainer.scrollTop = elements.chatContainer.scrollHeight;
+  }, 50);
+}
+
+function createAvatarBadge(extraClass) {
+  const badge = document.createElement('span');
+  badge.className = `avatar-badge ${extraClass || ''}`.trim();
+  badge.setAttribute('aria-hidden', 'true');
+
+  const img = document.createElement('img');
+  img.className = 'avatar-img';
+  img.alt = '';
+  img.draggable = false;
+  img.addEventListener('error', () => {
+    badge.classList.add('is-broken');
+    img.hidden = true;
+  });
+  img.src = 'assets/xiaoxing-avatar.png';
+
+  const fallback = document.createElement('span');
+  fallback.className = 'avatar-fallback';
+  badge.appendChild(img);
+  badge.appendChild(fallback);
+  return badge;
+}
+
+function setupAvatarFallbacks() {
+  const markBroken = (img) => {
+    const badge = img.closest('.avatar-badge');
+    if (badge) badge.classList.add('is-broken');
+    img.hidden = true;
+  };
+
+  document.querySelectorAll('img.avatar-img').forEach((img) => {
+    if (img.complete && img.naturalWidth === 0) markBroken(img);
+  });
+  document.addEventListener('error', (event) => {
+    const target = event.target;
+    if (
+      target instanceof HTMLImageElement &&
+      target.classList.contains('avatar-img')
+    ) {
+      markBroken(target);
+    }
+  }, true);
+}
+
+function getLastGroupSender() {
+  const children = elements.messages.children;
+  for (let i = children.length - 1; i >= 0; i -= 1) {
+    const node = children[i];
+    if (node.id === 'typing-indicator') continue;
+    if (!node.classList || !node.classList.contains('message')) return null;
+    if (node.classList.contains('bot')) return 'bot';
+    if (node.classList.contains('user')) return 'user';
+    return null;
+  }
+  return null;
+}
+
+function applyMessageGrouping(messageDiv, role) {
+  const sender = role === 'bot' || role === 'user' ? role : null;
+  const previousSender = sender ? getLastGroupSender() : null;
+  const continued = Boolean(sender && previousSender === sender);
+  messageDiv.classList.toggle('group-start', !continued);
+  messageDiv.classList.toggle('group-continued', continued);
+}
+
+function createMessageShell(role) {
+  const messageDiv = document.createElement('div');
+  messageDiv.className = `message ${role}`;
+
+  const avatar = role === 'bot' ? createAvatarBadge('message-avatar') : null;
+
+  const body = document.createElement('div');
+  body.className = 'message-body';
+
+  const bubble = document.createElement('div');
+  bubble.className = 'bubble';
+
+  const meta = document.createElement('div');
+  meta.className = 'meta';
+
+  body.appendChild(bubble);
+  body.appendChild(meta);
+
+  if (avatar) messageDiv.appendChild(avatar);
+  messageDiv.appendChild(body);
+  return { messageDiv, bubble, meta };
+}
+
+function addMessage(role, content, timeStr) {
+  const time = timeStr || getTimeStr();
+  const { messageDiv, bubble, meta } = createMessageShell(role);
+  bubble.textContent = content;
+  meta.textContent = role === 'bot' ? `小星 · ${time}` : time;
+
+  applyMessageGrouping(messageDiv, role);
+  elements.messages.appendChild(messageDiv);
+  scrollToBottom();
+  state.messageCount++;
+  return messageDiv;
+}
+
+function addSystemMessage(text, options = {}) {
+  const messageDiv = document.createElement('div');
+  messageDiv.className = 'message system group-start';
+  const bubble = document.createElement('div');
+  bubble.className = 'bubble';
+  bubble.textContent = text;
+  messageDiv.appendChild(bubble);
+  elements.messages.appendChild(messageDiv);
+  scrollToBottom();
+
+  if (options.autoDismiss) {
+    // 先完整展示 3 秒，再用 0.8 秒渐隐并从 DOM 移除。
+    messageDiv.classList.add('auto-dismiss');
+    setTimeout(() => {
+      messageDiv.classList.add('fading');
+      setTimeout(() => messageDiv.remove(), 900);
+    }, 3000);
+  }
+}
+
+function showTypingIndicator() {
+  const indicator = document.createElement('div');
+  indicator.className = 'message bot';
+  indicator.id = 'typing-indicator';
+  const bubble = document.createElement('div');
+  bubble.className = 'bubble';
+  bubble.innerHTML = `
+    <div class="typing-indicator">
+      <div class="dot"></div><div class="dot"></div><div class="dot"></div>
+    </div>`;
+  indicator.appendChild(bubble);
+  elements.messages.appendChild(indicator);
+  scrollToBottom();
+}
+
+function removeTypingIndicator() {
+  const el = document.getElementById('typing-indicator');
+  if (el) el.remove();
+}
+
+// ===== 发送消息 =====
+
+// 发送按钮的原始图标，流式结束后要还原
+const SEND_BTN_HTML = elements.sendBtn.innerHTML;
+
+function setStopMode(on) {
+  if (on) {
+    elements.sendBtn.classList.add('stopping');
+    elements.sendBtn.innerHTML = '停止';
+    elements.sendBtn.disabled = false;   // 停止必须可点
+    elements.sendBtn.title = '停止生成';
+    elements.sendBtn.setAttribute('aria-label', '停止生成');
+  } else {
+    elements.sendBtn.classList.remove('stopping');
+    elements.sendBtn.innerHTML = SEND_BTN_HTML;
+    elements.sendBtn.disabled = false;
+    elements.sendBtn.title = '发送';
+    elements.sendBtn.setAttribute('aria-label', '发送消息');
+  }
+}
+
+// 滚动节流：token 到达极快，逐条滚动会拖慢渲染
+let scrollScheduled = false;
+function scheduleScroll() {
+  if (scrollScheduled) return;
+  scrollScheduled = true;
+  requestAnimationFrame(() => {
+    scrollScheduled = false;
+    elements.chatContainer.scrollTop = elements.chatContainer.scrollHeight;
+  });
+}
+
+// 创建一个空的气泡，后续往里增量追加
+function startStreamingBubble() {
+  const { messageDiv: div, bubble, meta } = createMessageShell('bot');
+  div.dataset.streaming = '1';
+  bubble.textContent = '';
+  meta.textContent = `小星 · ${getTimeStr()}`;
+
+  applyMessageGrouping(div, 'bot');
+  elements.messages.appendChild(div);
+
+  state.streaming = { div, bubble };
+  state.messageCount++;
+  scheduleScroll();
+}
+
+function appendToken(token) {
+  if (!state.streaming) startStreamingBubble();
+  state.fullText += token;
+  state.streaming.bubble.textContent = state.fullText;
+  scheduleScroll();
+}
+
+// 收尾：清掉流式标记，恢复按钮，允许下一次发送
+function finishStreaming(suffix) {
+  removeTypingIndicator();
+
+  if (state.streaming) {
+    delete state.streaming.div.dataset.streaming;
+    if (suffix) state.streaming.bubble.textContent = state.fullText + suffix;
+    state.streaming = null;
+  }
+  state.fullText = '';
+  state.activeRequestId = null;
+  state.isSending = false;
+  setStopMode(false);
+  elements.input.focus();
+}
+
+function nextRequestId() {
+  state.requestId += 1;
+  return `${Date.now()}-${state.requestId}`;
+}
+
+// 流式失败时退回非流式，保证聊天不断
+async function sendViaFallback(message) {
+  try {
+    const result = await window.api.sendMessage(state.userId, message);
+    removeTypingIndicator();
+    if (result && result.emotion) applyEmotionMeta(result.emotion);
+    if (result.error) addMessage('bot', `出错了：${result.error}`);
+    else addMessage('bot', result.reply);
+  } catch (error) {
+    removeTypingIndicator();
+    addMessage('bot', '连接失败，请确认后端服务正在运行。');
+  } finally {
+    state.activeRequestId = null;
+    state.isSending = false;
+    setStopMode(false);
+    elements.input.focus();
+  }
+}
+
+async function sendMessage() {
+  const message = elements.input.value.trim();
+  if (!message || state.isSending) return;
+
+  elements.input.value = '';
+  elements.input.style.height = 'auto';
+  addMessage('user', message);
+
+  state.isSending = true;
+  state.fullText = '';
+  setStopMode(true);
+  showTypingIndicator();
+
+  const requestId = nextRequestId();
+  state.activeRequestId = requestId;
+
+  try {
+    await window.api.startStream(requestId, state.userId, message);
+  } catch (error) {
+    if (state.activeRequestId !== requestId) return;   // 已被新的流程接管
+    await sendViaFallback(message);
+  }
+}
+
+// 点「停止」：中断本次生成，已输出的内容保留
+async function stopStreaming() {
+  if (!state.activeRequestId) return;
+  const requestId = state.activeRequestId;
+  try {
+    await window.api.abortStream(requestId);
+  } catch (e) {
+    finishStreaming(' …');
+  }
+}
+
+// 按钮复用：空闲时发送，流式中停止
+function handleSendClick() {
+  if (state.isSending && state.activeRequestId) stopStreaming();
+  else sendMessage();
+}
+
+// 主进程推来的流式事件统一入口
+function handleStreamEvent(evt) {
+  if (!evt || !evt.requestId || evt.requestId !== state.activeRequestId) return;
+
+  switch (evt.type) {
+    case 'token':
+      appendToken(evt.token);
+      break;
+
+    case 'done':
+      // 以主进程累计的完整文本为准，避免本地拼接与它不一致
+      if (typeof evt.fullText === 'string' && evt.fullText.length > state.fullText.length) {
+        state.fullText = evt.fullText;
+      }
+      if (evt.emotion) applyEmotionMeta(evt.emotion);
+      if (!state.streaming && state.fullText) startStreamingBubble();
+      if (state.streaming) state.streaming.bubble.textContent = state.fullText;
+      finishStreaming('');
+      break;
+
+    case 'aborted':
+      finishStreaming(' …（已停止）');
+      break;
+
+    case 'error':
+      finishStreaming('');
+      addMessage('bot', `出错了：${evt.message}`);
+      break;
+  }
+}
+
+// 重启后端后回填聊天区，让界面和模型的上下文一致
+async function loadHistory() {
+  try {
+    const result = await window.api.getHistory(state.userId, 40);
+    if (!result || !Array.isArray(result.messages) || result.messages.length === 0) {
+      return 0;
+    }
+    for (const m of result.messages) {
+      if (m.role === 'user' || m.role === 'assistant') {
+        addMessage(
+          m.role === 'user' ? 'user' : 'bot',
+          m.content,
+          getTimeFromTs(m.ts)
+        );
+      }
+    }
+    addSystemMessage(`已接上上次对话（${result.messages.length} 条）`, {
+      autoDismiss: true,
+    });
+    return result.messages.length;
+  } catch (error) {
+    return 0;
+  }
+}
+
+// ===== 记忆面板 =====
+
+function closeMemoryPanel() {
+  state.memoryPanelOpen = false;
+  elements.memoryPanel.classList.add('hidden');
+}
+
+function toggleMemoryPanel() {
+  if (state.memoryPanelOpen) {
+    closeMemoryPanel();
+    return;
+  }
+  closeSettingsPanel();
+  state.memoryPanelOpen = true;
+  elements.memoryPanel.classList.remove('hidden');
+  loadMemories();
+}
+
+// ===== 设置面板 =====
+
+function closeSettingsPanel() {
+  state.settingsPanelOpen = false;
+  if (elements.settingsPanel) {
+    elements.settingsPanel.classList.add('hidden');
+  }
+}
+
+function toggleSettingsPanel() {
+  if (state.settingsPanelOpen) {
+    closeSettingsPanel();
+    return;
+  }
+  closeMemoryPanel();
+  state.settingsPanelOpen = true;
+  setSettingsStatus('', '');
+  applySettings();
+  elements.settingsPanel.classList.remove('hidden');
+}
+
+async function loadMemories() {
+  const result = await window.api.getMemories(state.userId);
+
+  if (result.error) {
+    elements.memoryList.innerHTML = `<div class="memory-empty">加载失败: ${result.error}</div>`;
+    return;
+  }
+
+  const memories = result.memories || [];
+  state.memoryEnabled = result.memory_enabled || false;
+
+  // 更新状态标签（fact = 结构化事实层，mem0 = 额外启用语义层）
+  const mode = result.memory_mode || (result.memory_enabled ? 'mem0' : 'fact');
+  if (mode === 'mem0') {
+    elements.memoryModeBadge.textContent = 'Mem0 语义记忆';
+    elements.memoryModeBadge.className = 'mem0';
+  } else if (mode === 'fact') {
+    elements.memoryModeBadge.textContent = '结构化记忆';
+    elements.memoryModeBadge.className = '';
+  } else {
+    elements.memoryModeBadge.textContent = '记忆未启用';
+    elements.memoryModeBadge.className = '';
+  }
+  elements.memoryCountBadge.textContent = `${memories.length} 条`;
+
+  // 渲染记忆列表
+  if (memories.length === 0) {
+    elements.memoryList.innerHTML = '<div class="memory-empty">还没有记忆，聊聊天让我记住你吧～</div>';
+    return;
+  }
+
+  elements.memoryList.innerHTML = '';
+  memories.forEach((item, index) => {
+    const div = document.createElement('div');
+    div.className = 'memory-item';
+
+    const text = document.createElement('div');
+    text.className = 'memory-text';
+    text.textContent = item.memory || '';
+
+    const meta = document.createElement('div');
+    meta.className = 'memory-meta';
+    const indexEl = document.createElement('span');
+    indexEl.textContent = `#${index + 1}`;
+    const sourceEl = document.createElement('span');
+    sourceEl.textContent = item.source === 'mem0' ? 'Mem0 语义' : '结构化事实';
+    meta.appendChild(indexEl);
+    meta.appendChild(sourceEl);
+
+    const deleteBtn = document.createElement('button');
+    deleteBtn.type = 'button';
+    deleteBtn.className = 'memory-delete';
+    deleteBtn.title = '删除这条记忆';
+    deleteBtn.setAttribute('aria-label', '删除这条记忆');
+    deleteBtn.textContent = '×';
+    deleteBtn.addEventListener('click', async () => {
+      if (!window.confirm('删除这条记忆？此操作不可撤销。')) return;
+      deleteBtn.disabled = true;
+      try {
+        const result = await window.api.deleteMemory(state.userId, item.id);
+        if (result && result.status === 'ok') {
+          await loadMemories();
+        } else {
+          deleteBtn.disabled = false;
+          window.alert((result && result.message) || '删除失败');
+        }
+      } catch (error) {
+        deleteBtn.disabled = false;
+        window.alert(`删除失败：${error.message}`);
+      }
+    });
+
+    div.appendChild(text);
+    div.appendChild(meta);
+    div.appendChild(deleteBtn);
+    elements.memoryList.appendChild(div);
+  });
+}
+
+async function clearAllMemories() {
+  if (!window.confirm('确定清空对话历史和全部长期记忆吗？小星的固定人设与你们的关系会保留；聊天记录、记忆、当前心情与临时边界冷却会被清空，此操作不可撤销。')) return;
+  const result = await window.api.clearMemories(state.userId);
+  if (result.status === 'ok' || result.memory === 'ok') {
+    elements.messages.innerHTML = '';
+    state.messageCount = 0;
+    addSystemMessage('对话历史、长期记忆、当前心情和临时边界冷却已全部清空；小星的固定人设与关系保留');
+    await loadEmotion();
+    if (state.memoryPanelOpen) {
+      loadMemories();
+    }
+  }
+}
+
+// ===== 事件绑定 =====
+
+// 空闲时发送，流式中变为「停止」
+elements.sendBtn.addEventListener('click', handleSendClick);
+
+elements.input.addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter') return;
+  // 中文输入法拼音组合期间，Enter 只用于确认候选词，不能发送消息
+  if (e.isComposing || e.keyCode === 229) return;
+
+  if (state.settings.send_key === 'ctrl_enter') {
+    if (e.ctrlKey || e.metaKey) {
+      e.preventDefault();
+      sendMessage();
+    }
+    return;
+  }
+
+  if (!e.shiftKey) {
+    e.preventDefault();
+    sendMessage();
+  }
+});
+
+elements.input.addEventListener('input', () => {
+  elements.input.style.height = 'auto';
+  elements.input.style.height = Math.min(elements.input.scrollHeight, 120) + 'px';
+});
+
+elements.btnClear.addEventListener('click', async () => {
+  if (state.messageCount === 0) return;
+  if (!window.confirm('确定清空对话历史吗？小星的固定人设与你们的关系不会改变；当前心情和临时边界冷却会重置，此操作不可撤销。')) return;
+  const result = await window.api.clearHistory(state.userId);
+  if (result.status === 'ok') {
+    elements.messages.innerHTML = '';
+    state.messageCount = 0;
+    addSystemMessage('对话已清空，小星的固定人设与关系保留');
+    await loadEmotion();
+  }
+});
+
+elements.btnMemory.addEventListener('click', toggleMemoryPanel);
+elements.btnCloseMemory.addEventListener('click', toggleMemoryPanel);
+elements.btnRefreshMemory.addEventListener('click', loadMemories);
+elements.btnClearMemory.addEventListener('click', clearAllMemories);
+
+if (elements.btnSettings) {
+  elements.btnSettings.addEventListener('click', toggleSettingsPanel);
+}
+if (elements.btnCloseSettings) {
+  elements.btnCloseSettings.addEventListener('click', closeSettingsPanel);
+}
+
+document.querySelectorAll('[data-font-size-option]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const value = btn.dataset.fontSizeOption;
+    if (state.settings.font_size === value) return;
+    saveSettings({ font_size: value });
+  });
+});
+
+document.querySelectorAll('[data-toggle-setting]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const key = btn.dataset.toggleSetting;
+    if (!(key in DEFAULT_SETTINGS)) return;
+    saveSettings({ [key]: !state.settings[key] });
+  });
+});
+
+const settingSendKey = document.getElementById('setting-send-key');
+if (settingSendKey) {
+  settingSendKey.addEventListener('change', () => {
+    if (state.settings.send_key === settingSendKey.value) return;
+    saveSettings({ send_key: settingSendKey.value });
+  });
+}
+
+// 顶部形象开关由 live2d.js 实际切换，这里在切换后把新状态写入设置
+if (elements.btnAvatarToggle) {
+  elements.btnAvatarToggle.addEventListener('click', () => {
+    setTimeout(() => {
+      const stage = document.getElementById('avatar-stage');
+      const visible = Boolean(stage && !stage.classList.contains('collapsed'));
+      if (state.settings.show_avatar_stage === visible) return;
+      saveSettings({ show_avatar_stage: visible });
+    }, 0);
+  });
+}
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && state.settingsPanelOpen) {
+    closeSettingsPanel();
+  }
+});
+
+// ===== 初始化 =====
+
+async function init() {
+  setupAvatarFallbacks();
+  applySettings();
+
+  const health = await window.api.healthCheck();
+  if (health.status === 'ok') {
+    setConnectionStatus(true);
+    await loadSettings();
+    await loadEmotion();
+
+    if (health.memory_available) {
+      elements.btnMemory.style.opacity = '1';
+    }
+
+    if (!health.api_key_set) {
+      addSystemMessage('⚠️ 请先在 backend/.env 中设置 DEEPSEEK_API_KEY');
+      return;
+    }
+
+    // 订阅流式事件（只订阅一次，所有请求共用，按 requestId 过滤）
+    if (!state.unsubStream && window.api.onStreamEvent) {
+      state.unsubStream = window.api.onStreamEvent(handleStreamEvent);
+    }
+
+    // 先回填历史：有上文就接上，没有才打招呼，避免重启后"失忆式"问候
+    const restored = await loadHistory();
+
+    if (restored === 0) {
+      const greeting = await window.api.getGreeting(state.userId);
+      if (greeting.greeting) {
+        addMessage('bot', greeting.greeting);
+      }
+    }
+
+    // 如果记忆系统可用，显示提示
+    if (health.memory_available) {
+      addSystemMessage('长期记忆已启用，点击顶部按钮查看', {
+        autoDismiss: true,
+      });
+    }
+
+    if (health.mem0_requested && health.mem0_error) {
+      const reason = String(health.mem0_error).slice(0, 200);
+      addSystemMessage(`⚠️ Mem0 未启用，当前仍使用结构化记忆：${reason}`);
+    }
+  } else {
+    setConnectionStatus(false);
+    addSystemMessage('后端服务未启动，请先启动 Python 后端');
+  }
+}
+
+function setConnectionStatus(online) {
+  if (!elements.btnStatus) return;
+  elements.btnStatus.classList.toggle('is-online', online);
+  elements.btnStatus.classList.toggle('is-offline', !online);
+  elements.btnStatus.title = online ? '后端已连接' : '后端未连接';
+  elements.btnStatus.setAttribute(
+    'aria-label',
+    online ? '后端已连接' : '后端未连接'
+  );
+}
+
+document.addEventListener('DOMContentLoaded', init);

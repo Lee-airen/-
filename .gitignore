@@ -1,0 +1,29 @@
+# 本地密钥
+backend/.env
+.env
+
+# 私人运行数据
+backend/data/histories.json
+backend/data/conversation_summaries.json
+backend/data/memory_facts.json
+backend/data/persona_state.json
+backend/data/settings.json
+backend/data/emotion_state.json
+backend/data/*.tmp
+backend/data/*.broken.*
+backend/data/chroma_db/
+logs/
+
+# 依赖与缓存
+frontend/node_modules/
+__pycache__/
+*.pyc
+
+# 系统与编辑器
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# 本地调试残留（不参与版本管理）
+backend/write_probe.txt
