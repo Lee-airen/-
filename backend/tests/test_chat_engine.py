@@ -1030,7 +1030,7 @@ class ChatEngineTests(unittest.TestCase):
         self.assertIn("不自行添加没提供过的动作", policy)
         # 常驻主提示词已大幅压缩；2026-12-22 增加 few-shot 语气样本后略有回升，
         # 加上动态策略与详细块的总长仍明显低于旧版“单独主提示词 + 旧规则”的体量。
-        self.assertLess(len(messages[0]["content"]) + len(policy), 5100)
+        self.assertLess(len(messages[0]["content"]) + len(policy), 5250)
 
     def test_low_energy_message_gets_no_question_policy_after_dating_history(self):
         self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
@@ -1393,6 +1393,27 @@ class ChatEngineTests(unittest.TestCase):
         self.engine._commit_history("u1", "寒假一起去看电影吧", "好呀，说好了。")
         policy = self._last_system_message(self.engine._build_messages("u1", "今天复习有点累"))
         self.assertNotIn("可以自然想起的事", policy)
+
+    # ===== 减少“接住 + 关心 + 提问”三段式 AI 腔 =====
+
+    def test_question_streak_adds_no_question_nudge_to_policy(self):
+        self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
+        self.engine._commit_history("u1", "今天好累", "怎么了？")
+        self.engine._commit_history("u1", "复习了一天", "要不要先歇会儿？")
+        self.engine._commit_history("u1", "还行吧", "那你现在感觉好点了吗？")
+        messages = self.engine._build_messages("u1", "有点撑不住了")
+        policy = self._last_system_message(messages)
+        self.assertIn("最近几条回复你都是用问句收尾的", policy)
+        self.assertIn("这一轮不用提问", policy)
+
+    def test_question_streak_resets_after_a_statement_reply(self):
+        self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
+        self.engine._commit_history("u1", "今天好累", "怎么了？")
+        self.engine._commit_history("u1", "复习了一天", "要不要先歇会儿？")
+        self.engine._commit_history("u1", "还行吧", "那就先歇着，我陪着你。")
+        messages = self.engine._build_messages("u1", "有点撑不住了")
+        policy = self._last_system_message(messages)
+        self.assertNotIn("最近几条回复你都是用问句收尾的", policy)
 
 
 if __name__ == "__main__":

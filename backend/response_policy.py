@@ -42,6 +42,14 @@ INTIMACY_MARKERS_RE = re.compile(
     r"(?:看到|见到|收到|听见|听到)你.{0,20}(?:开心|高兴|安心|踏实|软))"
 )
 
+# 问句收尾判定：问号，或以“吗/呢/么/怎么样/是不是…”等收尾。
+_QUESTION_TAIL_RE = re.compile(
+    r"(?:[?？]|(?:吗|呢|么|怎么样|为什么|是不是|要不要|好不好|行不行|对不对)[。！!…~～\s]*$)"
+)
+
+# 连续多少条小星回复都以问句收尾时，本轮给一句“这轮别问了”的轻提醒（不是硬约束）。
+QUESTION_STREAK_TURNS = 3
+
 
 def _tidy(text: str) -> str:
     return _TIDY_RE.sub("", text or "").strip()
@@ -64,6 +72,24 @@ def is_low_energy_message(text: str) -> bool:
     return bool(core and len(core) <= 12 and _LOW_ENERGY_RE.fullmatch(core))
 
 
+def _assistant_question_streak(history, limit: int = QUESTION_STREAK_TURNS) -> int:
+    """统计小星最近连续几条回复是以问句收尾的；遇到非问句回复即中断。"""
+    streak = 0
+    for message in reversed(list(history or [])):
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        text = str(message.get("content") or "").strip()
+        if not text:
+            continue
+        if _QUESTION_TAIL_RE.search(text):
+            streak += 1
+            if streak >= limit:
+                return streak
+        else:
+            break
+    return streak
+
+
 def build_turn_response_policy(
     user_message: str,
     relationship_status: str = "secret_crush",
@@ -81,6 +107,7 @@ def build_turn_response_policy(
     low_energy = is_low_energy_message(user_message)
     farewell = (not low_energy) and is_farewell_message(user_message)
     greeting = (not low_energy and not farewell) and is_greeting_message(user_message)
+    question_streak = _assistant_question_streak(history)
 
     if boundary_cooldown:
         lines.append("- 本轮仍处于边界保护模式：先遵守上面的克制语气和事实边界，不撒娇、不讨好。")
@@ -107,6 +134,18 @@ def build_turn_response_policy(
             "不要习惯性地每轮用问句收尾；只有确实好奇或需要确认时才问，最多一个自然的问题。"
             "拿不准就直说“不知道诶”或“让我想想”，不用每轮都给完整答案或建议。"
             "像这样：他讲一件事，先顺着他的感受接一句，再带一点你自己的想法，不用每轮都总结或给建议。"
+        )
+
+    # 轻提醒：连续几条回复都以问句收尾时，本轮换一种收束方式；不是硬规则，也不触发重写。
+    if (
+        not boundary_cooldown
+        and not low_energy
+        and not farewell
+        and question_streak >= QUESTION_STREAK_TURNS
+    ):
+        lines.append(
+            "- 最近几条回复你都是用问句收尾的，别再延续“接一句、关心一句、最后再抛个问题”的节奏了。"
+            "这一轮不用提问：直接接住他的话、说说你自己的感受或想法，或者轻轻收个尾，把话头留在你这边也行。"
         )
 
     if not boundary_cooldown:
@@ -149,9 +188,6 @@ def build_turn_response_policy(
 
 # ---------- 输出自检：只做高置信、低误报的硬约束兜底 ----------
 
-_QUESTION_TAIL_RE = re.compile(
-    r"(?:[?？]|(?:吗|呢|么|怎么样|为什么|是不是|要不要|好不好|行不行|对不对)[。！!…~～\s]*$)"
-)
 _WARM_REFERENCE_RE = re.compile(r"(?:咱们|我们|约|一起|电影|见面)")
 _DURATION_OVERREACH_RE = re.compile(r"(?:一整天|整天|好几天|忙了几天|好几个小时|好几个钟头|从早到晚|通宵)")
 _SCHEDULE_OVERREACH_RE = re.compile(

@@ -98,6 +98,66 @@ class TurnResponsePolicyTests(unittest.TestCase):
                 policy = build_turn_response_policy(message, "dating", history=[])
                 self.assertIn("像这样：", policy)
 
+    def test_question_streak_nudges_away_from_ending_with_question(self):
+        q_history = [
+            assistant("今天过得怎么样？"),
+            assistant("那你呢"),
+            assistant("还好吗？"),
+        ]
+        policy = build_turn_response_policy("今天复习有点累", "dating", history=q_history)
+        self.assertIn("最近几条回复你都是用问句收尾的", policy)
+        self.assertIn("这一轮不用提问", policy)
+        self.assertIn("说说你自己的感受或想法", policy)
+        # 只是轻提醒，不是硬约束：不产生新违规码，也不影响自检放行
+        self.assertEqual(
+            find_response_violations(
+                "今天复习辛苦了，先歇会儿。", "今天复习有点累", "dating", history=q_history
+            ),
+            [],
+        )
+        self.assertEqual(
+            find_response_violations(
+                "今天复习辛苦了，先歇会儿？", "今天复习有点累", "dating", history=q_history
+            ),
+            [],
+        )
+
+        # 只连续 2 条问句不提醒
+        two = [assistant("今天过得怎么样？") for _ in range(2)]
+        self.assertNotIn(
+            "最近几条回复你都是用问句收尾的",
+            build_turn_response_policy("今天复习有点累", "dating", history=two),
+        )
+        # 最近一条不是问句就中断统计
+        mixed = [
+            assistant("今天过得怎么样？"),
+            assistant("今天过得怎么样？"),
+            assistant("那就先歇会儿。"),
+        ]
+        self.assertNotIn(
+            "最近几条回复你都是用问句收尾的",
+            build_turn_response_policy("今天复习有点累", "dating", history=mixed),
+        )
+        # 低能量、道别、边界冷却不叠加这条提醒
+        for message in ("嗯嗯", "晚安"):
+            with self.subTest(message=message):
+                self.assertNotIn(
+                    "最近几条回复你都是用问句收尾的",
+                    build_turn_response_policy(message, "dating", history=q_history),
+                )
+        self.assertNotIn(
+            "最近几条回复你都是用问句收尾的",
+            build_turn_response_policy(
+                "你住几号楼", "dating", history=q_history, boundary_cooldown=True
+            ),
+        )
+        # 问候轮同样适用（不打断问候分支的既有要求）
+        greeting_policy = build_turn_response_policy(
+            "小星姐，中午好啊", "dating", history=q_history
+        )
+        self.assertIn("最近几条回复你都是用问句收尾的", greeting_policy)
+        self.assertIn("别做礼貌的问候复读机", greeting_policy)
+
     def test_no_mechanical_name_or_intimacy_cadence_in_policy(self):
         """已删除按轮次强查称呼/亲昵的规则：普通日常回复不再被逼着叫“知夏”或表白。"""
         cold_history = [assistant("那就先歇一会儿。") for _ in range(8)]
