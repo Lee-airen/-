@@ -49,8 +49,15 @@ const state = {
   // ===== 流式对话 =====
   requestId: 0,           // 自增序号，用于把事件匹配到对应请求
   activeRequestId: null,  // 当前正在进行的那一次（无进行中则为 null）
-  streaming: null,        // { messageDiv, bubble, textNode }
+  streaming: null,        // { messageDiv, bubble }
   fullText: '',           // 本次已接收的完整回复
+  revealedText: '',       // 已经按打字节奏展示出来的部分
+  pendingChars: [],       // 还没展示的字符队列（拟人打字节奏）
+  paceTimer: null,        // 打字节奏定时器
+  paceLastChar: '',       // 上一个展示出的字符，决定下一次停顿
+  paceSentenceLen: 0,     // 当前句已展示字数，决定句末停顿长短
+  paceResetNext: false,   // 刚展示完句末标点：下一字开始时重置句长
+  pendingFinish: null,    // { suffix }：上游已结束，等队列播完再收尾
   unsubStream: null,      // 取消事件订阅的函数
   lastUserMessage: '',    // 最近一次用户消息，失败后“重试”复用
 };
@@ -474,6 +481,123 @@ function scheduleScroll() {
   });
 }
 
+// ===== 拟人打字节奏 =====
+// 真人在微信上不是一次吐一整段：字与字之间有间隔，逗号略停，句末停顿更久，
+// 句子越长停顿越明显；积压太多时自动加速追上，避免回复越拖越久。
+// 设置里开启“减少动效”时不做逐字延迟，直接整段显示。
+const STREAM_PACING = Object.freeze({
+  charMs: 26,             // 普通字之间的基础间隔
+  commaMs: 110,           // 逗号/顿号后的短停
+  sentenceBaseMs: 260,    // 句末基础停顿
+  sentencePerCharMs: 14,  // 句子每多一个字增加的停顿
+  sentenceMaxMs: 800,     // 单次句末停顿上限
+  firstCharMs: 90,        // 开口前的轻微停顿（保留“正在输入”的感觉）
+  jitterMin: 0.75,        // 随机抖动下限
+  jitterMax: 1.25,        // 随机抖动上限
+  catchUpBacklog: 24,     // 积压超过这个字数开始加速
+  catchUpFactor: 0.5,     // 加速时的时间倍率
+});
+const SENTENCE_END_RE = /[。！？!?…\n]/;
+const CLAUSE_PAUSE_RE = /[，,、；;：:]/;
+
+// 纯函数：算出展示下一个字之前该等多久（测试可注入 rng）。
+function computePaceDelay(prevChar, sentenceLen, backlog, rng) {
+  const random = typeof rng === 'function' ? rng : Math.random;
+  const jitter = STREAM_PACING.jitterMin
+    + random() * (STREAM_PACING.jitterMax - STREAM_PACING.jitterMin);
+  let delay;
+  if (!prevChar) {
+    delay = STREAM_PACING.firstCharMs;
+  } else if (SENTENCE_END_RE.test(prevChar)) {
+    const pause = Math.min(
+      STREAM_PACING.sentenceMaxMs,
+      STREAM_PACING.sentenceBaseMs + Math.max(0, sentenceLen) * STREAM_PACING.sentencePerCharMs
+    );
+    delay = pause;
+  } else if (CLAUSE_PAUSE_RE.test(prevChar)) {
+    delay = STREAM_PACING.commaMs;
+  } else {
+    delay = STREAM_PACING.charMs;
+  }
+  if (backlog > STREAM_PACING.catchUpBacklog) {
+    delay *= STREAM_PACING.catchUpFactor;
+  }
+  return Math.round(delay * jitter);
+}
+
+function stopPaceTimer() {
+  if (state.paceTimer) {
+    clearTimeout(state.paceTimer);
+    state.paceTimer = null;
+  }
+}
+
+function resetPaceState() {
+  stopPaceTimer();
+  state.revealedText = '';
+  state.pendingChars = [];
+  state.paceLastChar = '';
+  state.paceSentenceLen = 0;
+  state.paceResetNext = false;
+  state.pendingFinish = null;
+}
+
+// 把队列里还没展示的字一次性显示出来（收尾/停止/减少动效时用）
+function flushPendingStream() {
+  stopPaceTimer();
+  state.pendingChars = [];
+  if (state.streaming) {
+    state.revealedText = state.fullText;
+    state.streaming.bubble.textContent = state.revealedText;
+    scheduleScroll();
+  }
+}
+
+function revealNextChars() {
+  if (!state.streaming || !state.pendingChars.length) return;
+  // 积压很多时一次多吐几个字，避免回复比生成还慢太多
+  const step = state.pendingChars.length > STREAM_PACING.catchUpBacklog * 2 ? 2 : 1;
+  for (let i = 0; i < step && state.pendingChars.length; i += 1) {
+    const ch = state.pendingChars.shift();
+    if (state.paceResetNext) {
+      state.paceSentenceLen = 0;
+      state.paceResetNext = false;
+    }
+    state.revealedText += ch;
+    state.paceLastChar = ch;
+    if (SENTENCE_END_RE.test(ch)) {
+      // 句末：先保留本句长度用于计算停顿，下一个字开始时再清零
+      state.paceResetNext = true;
+    } else {
+      state.paceSentenceLen += 1;
+    }
+  }
+  state.streaming.bubble.textContent = state.revealedText;
+  scheduleScroll();
+}
+
+function pumpStreamPacing() {
+  if (state.paceTimer || !state.streaming) return;
+  if (!state.pendingChars.length) {
+    if (state.pendingFinish) {
+      const { suffix } = state.pendingFinish;
+      state.pendingFinish = null;
+      finishStreaming(suffix);
+    }
+    return;
+  }
+  const delay = computePaceDelay(
+    state.paceLastChar,
+    state.paceSentenceLen,
+    state.pendingChars.length
+  );
+  state.paceTimer = setTimeout(() => {
+    state.paceTimer = null;
+    revealNextChars();
+    pumpStreamPacing();
+  }, delay);
+}
+
 // 创建一个空的气泡，后续往里增量追加
 function startStreamingBubble() {
   const { messageDiv: div, bubble, meta } = createMessageShell('bot');
@@ -485,27 +609,46 @@ function startStreamingBubble() {
   elements.messages.appendChild(div);
 
   state.streaming = { div, bubble };
+  state.revealedText = '';
+  state.pendingChars = [];
+  state.paceLastChar = '';
+  state.paceSentenceLen = 0;
+  state.paceResetNext = false;
   state.messageCount++;
   scheduleScroll();
 }
 
 function appendToken(token) {
-  if (!state.streaming) startStreamingBubble();
+  if (!token) return;
   state.fullText += token;
-  state.streaming.bubble.textContent = state.fullText;
-  scheduleScroll();
+  if (!state.streaming) startStreamingBubble();
+  state.pendingChars.push(...Array.from(token));
+  if (state.settings.reduced_motion) {
+    // 减少动效：不做逐字延迟，直接整段显示
+    flushPendingStream();
+    return;
+  }
+  pumpStreamPacing();
 }
 
 // 收尾：清掉流式标记，恢复按钮，允许下一次发送
 function finishStreaming(suffix) {
   removeTypingIndicator();
+  stopPaceTimer();
+  state.pendingFinish = null;
 
   if (state.streaming) {
     delete state.streaming.div.dataset.streaming;
-    if (suffix) state.streaming.bubble.textContent = state.fullText + suffix;
+    // 以完整文本收尾：队列里没来得及播完的字也一并显示，避免丢字
+    state.streaming.bubble.textContent = state.fullText + (suffix || '');
     state.streaming = null;
   }
   state.fullText = '';
+  state.revealedText = '';
+  state.pendingChars = [];
+  state.paceLastChar = '';
+  state.paceSentenceLen = 0;
+  state.paceResetNext = false;
   state.activeRequestId = null;
   state.isSending = false;
   setStopMode(false);
@@ -575,6 +718,7 @@ async function dispatchMessage(message, options = {}) {
 
   state.isSending = true;
   state.fullText = '';
+  resetPaceState();
   setStopMode(true);
   showTypingIndicator();
 
@@ -629,16 +773,32 @@ function handleStreamEvent(evt) {
       appendToken(evt.token);
       break;
 
-    case 'done':
+    case 'done': {
       // 以主进程累计的完整文本为准，避免本地拼接与它不一致
       if (typeof evt.fullText === 'string' && evt.fullText.length > state.fullText.length) {
         state.fullText = evt.fullText;
       }
       if (evt.emotion) applyEmotionMeta(evt.emotion);
       if (!state.streaming && state.fullText) startStreamingBubble();
-      if (state.streaming) state.streaming.bubble.textContent = state.fullText;
-      finishStreaming('');
+      if (state.streaming) {
+        // 补齐本地尚未收到的尾巴（正常 token 流下不会有差值）
+        const total = Array.from(state.fullText);
+        const shown = Array.from(state.revealedText).length + state.pendingChars.length;
+        if (total.length > shown) {
+          state.pendingChars.push(...total.slice(shown));
+        }
+      }
+      if (state.settings.reduced_motion) {
+        flushPendingStream();
+        finishStreaming('');
+        break;
+      }
+      // 队列里还有没播完的字：按节奏播完再收尾；没有积压就立刻结束
+      state.pendingFinish = { suffix: '' };
+      if (state.pendingChars.length) pumpStreamPacing();
+      else finishStreaming('');
       break;
+    }
 
     case 'aborted':
       finishStreaming(' …（已停止）');

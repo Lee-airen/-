@@ -349,19 +349,69 @@ class PersonaTests(unittest.TestCase):
 
     def test_fixed_profile_prompt_is_substantially_compressed(self):
         # 压缩前 dating 常驻主提示词约 4977 字；重构后应明显缩短，留出注意力给靠后的本轮策略。
+        # 2026-12-22 增加 few-shot 语气样本（替代部分规则清单），常驻约 +340 字，上限相应上调。
         base = build_system_prompt(relationship_status="dating")
         greeting_with_detail = build_system_prompt(
             relationship_status="dating", latest_user_message="小星姐，中午好啊"
         )
-        self.assertLess(len(base), 3100)
-        self.assertLess(len(greeting_with_detail), 3800)
+        self.assertLess(len(base), 3400)
+        self.assertLess(len(greeting_with_detail), 4100)
         self.assertNotIn("### 说话的感觉", base)
         self.assertNotIn("说话风格：", base)
         self.assertEqual(base.count("## 固定人物档案"), 1)
         self.assertEqual(base.count("## 身份与视角"), 1)
         self.assertEqual(base.count("## 对话规则"), 1)
-        self.assertEqual(base.count("\n16. "), 1)
+        self.assertEqual(base.count("\n11. "), 1)
+        self.assertNotIn("\n12. ", base)
         self.assertNotIn("\n27. ", base)
+
+    def test_tone_samples_are_injected_and_match_relationship(self):
+        from tone_samples import (
+            CORE_SAMPLES,
+            CRUSH_SAMPLES,
+            DATING_SAMPLES,
+            FRIENDS_SAMPLES,
+            build_tone_samples_section,
+        )
+
+        dating_prompt = build_system_prompt(relationship_status="dating")
+        crush_prompt = build_system_prompt(relationship_status="secret_crush")
+        friends_prompt = build_system_prompt(relationship_status="friends")
+
+        self.assertEqual(dating_prompt.count("### 语气示范"), 1)
+        self.assertIn("学她的语感和分寸，不要照抄原句", dating_prompt)
+        for user_line, reply_line in CORE_SAMPLES:
+            self.assertIn(f"知夏：{user_line}", dating_prompt)
+            self.assertIn(f"小星：{reply_line}", dating_prompt)
+        # 不同关系只注入对应的专属样本，避免恋人样本出现在朋友/暗恋语境里。
+        for user_line, reply_line in DATING_SAMPLES:
+            self.assertIn(f"小星：{reply_line}", dating_prompt)
+            self.assertNotIn(f"小星：{reply_line}", crush_prompt)
+            self.assertNotIn(f"小星：{reply_line}", friends_prompt)
+        for user_line, reply_line in CRUSH_SAMPLES:
+            self.assertIn(f"小星：{reply_line}", crush_prompt)
+            self.assertNotIn(f"小星：{reply_line}", dating_prompt)
+        for user_line, reply_line in FRIENDS_SAMPLES:
+            self.assertIn(f"小星：{reply_line}", friends_prompt)
+        self.assertNotEqual(
+            build_tone_samples_section("dating"), build_tone_samples_section("friends")
+        )
+
+    def test_tone_samples_do_not_contain_fact_overreach_triggers(self):
+        # 样本会进入 grounding_text，不能含“一整天/我刚吃了/明天要早起”这类可被当事实引用的词。
+        from response_policy import (
+            _DURATION_OVERREACH_RE,
+            _SCHEDULE_OVERREACH_RE,
+            _SELF_ACTION_RE,
+        )
+        from tone_samples import build_tone_samples_section
+
+        for status in ("secret_crush", "dating", "friends"):
+            section = build_tone_samples_section(status)
+            with self.subTest(status=status):
+                self.assertIsNone(_DURATION_OVERREACH_RE.search(section))
+                self.assertIsNone(_SCHEDULE_OVERREACH_RE.search(section))
+                self.assertIsNone(_SELF_ACTION_RE.search(section))
 
 
 if __name__ == "__main__":

@@ -87,6 +87,13 @@ class TurnResponsePolicyTests(unittest.TestCase):
         self.assertIn("不要习惯性地每轮用问句收尾", policy)
         self.assertIn("只有确实好奇或需要确认时才问", policy)
 
+    def test_turn_policy_gives_short_tone_examples_per_scene(self):
+        # 用一两句“像这样”的示范替代纯禁令，模型更容易抓住口吻。
+        for message in ("嗯嗯", "小星姐，中午好啊", "晚安", "今天复习有点累"):
+            with self.subTest(message=message):
+                policy = build_turn_response_policy(message, "dating", history=[])
+                self.assertIn("像这样：", policy)
+
     def test_no_mechanical_name_or_intimacy_cadence_in_policy(self):
         """已删除按轮次强查称呼/亲昵的规则：普通日常回复不再被逼着叫“知夏”或表白。"""
         cold_history = [assistant("那就先歇一会儿。") for _ in range(8)]

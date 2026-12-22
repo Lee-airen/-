@@ -99,7 +99,7 @@ test('清空对话后重新渲染的第一条机器人消息重新成为组首',
   assert.equal(last.querySelector('.bubble').textContent, '清空后的新消息');
 });
 
-test('流式 token 追加更新同一个气泡并保留消息计数', () => {
+test('流式 token 先入队，按节奏逐字展示，flush 后显示完整文本', () => {
   const dom = createApp();
   const { window } = dom;
   const doc = window.document;
@@ -111,13 +111,86 @@ test('流式 token 追加更新同一个气泡并保留消息计数', () => {
 
   const reply = doc.querySelector('#messages .message.bot');
   assert.ok(reply);
-  assert.equal(reply.querySelector('.bubble').textContent, '你好');
+  // 拟人节奏：token 到达后先排队，不会瞬间把整段糊在气泡里
+  assert.equal(reply.querySelector('.bubble').textContent, '');
   assert.equal(reply.dataset.streaming, '1');
   assert.equal(doc.querySelectorAll('#messages .message.bot').length, 1);
+
+  window.flushPendingStream();
+  assert.equal(reply.querySelector('.bubble').textContent, '你好');
+  assert.equal(reply.dataset.streaming, '1');
 
   window.finishStreaming('');
   assert.equal(reply.hasAttribute('data-streaming'), false);
   assert.equal(reply.querySelector('.bubble').textContent, '你好');
+});
+
+test('打字停顿：句末 > 逗号 > 普通字，长句停顿更久，积压时自动加速', () => {
+  const dom = createApp();
+  const { window } = dom;
+  const fixed = () => 0.5;   // 固定抖动，便于比较
+
+  const plain = window.computePaceDelay('好', 3, 0, fixed);
+  const comma = window.computePaceDelay('，', 3, 0, fixed);
+  const sentenceShort = window.computePaceDelay('。', 4, 0, fixed);
+  const sentenceLong = window.computePaceDelay('。', 20, 0, fixed);
+
+  assert.ok(plain > 0);
+  assert.ok(plain < comma, '逗号后应比普通字停得久');
+  assert.ok(comma < sentenceShort, '句末应比逗号停得久');
+  assert.ok(sentenceShort < sentenceLong, '句子越长，句末停顿应越久');
+  assert.ok(window.computePaceDelay('', 0, 0, fixed) > 0, '开口前有轻微停顿');
+  assert.ok(
+    window.computePaceDelay('好', 3, 40, fixed) < plain,
+    '积压超过阈值时应加速追上'
+  );
+});
+
+test('开启“减少动效”时流式直接整段显示，不做逐字延迟', () => {
+  const dom = createApp();
+  const { window } = dom;
+  window.applySettings({ reduced_motion: true });
+  window.startStreamingBubble();
+  window.appendToken('你好');
+  window.appendToken('呀');
+
+  const reply = window.document.querySelector('#messages .message.bot');
+  assert.equal(reply.querySelector('.bubble').textContent, '你好呀');
+  window.finishStreaming('');
+});
+
+test('done 到达时等队列按节奏播完再收尾，不截断也不抢跑', async () => {
+  const dom = createApp();
+  const { window } = dom;
+  const doc = window.document;
+  let captured = null;
+  window.api.startStream = async (requestId) => {
+    captured = requestId;
+    return { ok: true };
+  };
+
+  const input = doc.getElementById('message-input');
+  input.value = '在吗';
+  window.sendMessage();
+  await tick();
+  await tick();
+  assert.ok(captured);
+
+  window.handleStreamEvent({ requestId: captured, type: 'token', token: '好。' });
+  window.handleStreamEvent({ requestId: captured, type: 'done', fullText: '好。' });
+
+  const reply = doc.querySelector('#messages .message.bot[data-streaming="1"]');
+  assert.ok(reply);
+  // done 已到但字还没播完：保持流式态，气泡暂时为空，不会被整段直接覆盖
+  assert.equal(reply.querySelector('.bubble').textContent, '');
+  assert.equal(reply.dataset.streaming, '1');
+
+  // 等节奏播完（首字 + 字间 + 句末停顿，余量留足）
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  assert.equal(reply.querySelector('.bubble').textContent, '好。');
+  assert.equal(reply.hasAttribute('data-streaming'), false);
+  assert.equal(doc.getElementById('typing-indicator'), null);
+  assert.equal(doc.querySelectorAll('#messages .message.bot').length, 1);
 });
 
 test('流式失败显示友好提示，点重试复用上一条用户消息且不重复追加气泡', async () => {
