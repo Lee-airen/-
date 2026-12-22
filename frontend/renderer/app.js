@@ -27,6 +27,13 @@ const RELATIONSHIP_LABELS = Object.freeze({
   friends: '以朋友相处',
 });
 
+const MEMORY_ORIGIN_LABELS = Object.freeze({
+  user_message: '对话原话',
+  user_reply: '回答追问补记',
+  system_auto: '系统维护',
+  legacy: '旧版记录',
+});
+
 // ===== 状态管理 =====
 const state = {
   userId: 'default_user',
@@ -76,6 +83,11 @@ const elements = {
 };
 
 // ===== 工具函数 =====
+
+function formatMemoryRecordedAt(value) {
+  const match = String(value || '').match(/^\d{4}-(\d{2})-(\d{2})T(\d{2}):(\d{2})/);
+  return match ? `${match[1]}-${match[2]} ${match[3]}:${match[4]}` : '';
+}
 
 function getTimeStr() {
   return new Date().toLocaleTimeString('zh-CN', {
@@ -690,7 +702,18 @@ async function loadMemories() {
     const indexEl = document.createElement('span');
     indexEl.textContent = `#${index + 1}`;
     const sourceEl = document.createElement('span');
-    sourceEl.textContent = item.source === 'mem0' ? 'Mem0 语义' : '结构化事实';
+    sourceEl.className = 'memory-meta-source';
+    if (item.source === 'mem0') {
+      sourceEl.textContent = 'Mem0 语义';
+    } else {
+      const provenance = [
+        '结构化事实',
+        MEMORY_ORIGIN_LABELS[item.origin] || '来源未知',
+        formatMemoryRecordedAt(item.recorded_at),
+      ].filter(Boolean);
+      sourceEl.textContent = provenance.join(' · ');
+      if (item.evidence) sourceEl.title = `来源原话：${item.evidence}`;
+    }
     meta.appendChild(indexEl);
     meta.appendChild(sourceEl);
 

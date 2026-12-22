@@ -7,7 +7,7 @@
     "start": "electron .",
     "backend": "cd ../backend && python main.py",
     "dev": "concurrently \"npm run backend\" \"npm run start\"",
-    "test": "node --test tests/avatar-state.test.js tests/sse-parser.test.js tests/message-view.test.js tests/settings-view.test.js tests/emotion-view.test.js"
+    "test": "node --test tests/avatar-state.test.js tests/sse-parser.test.js tests/message-view.test.js tests/settings-view.test.js tests/emotion-view.test.js tests/memory-view.test.js"
   },
   "dependencies": {
     "concurrently": "^8.2.0"

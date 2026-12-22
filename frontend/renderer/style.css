@@ -438,9 +438,17 @@ a {
 .memory-item .memory-meta {
   display: flex;
   justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px;
   margin-top: 8px;
   color: var(--text-muted);
   font-size: 11px;
+}
+
+.memory-item .memory-meta-source {
+  min-width: 0;
+  text-align: right;
+  overflow-wrap: anywhere;
 }
 
 .memory-delete {

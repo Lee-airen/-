@@ -461,6 +461,7 @@ class ChatEngine:
                 "year",
                 str(now.year),
                 raw="系统自动维护当前年份",
+                origin="system_auto",
             )
 
     def _maybe_capture_place(self, user_id: str, user_message: str):
@@ -489,7 +490,9 @@ class ChatEngine:
         city = _extract_city_reply(user_message)
         if not city:
             return None
-        self.memory_manager.set_single_fact(user_id, target_slot, city, raw=user_message)
+        self.memory_manager.set_single_fact(
+            user_id, target_slot, city, raw=user_message, origin="user_reply"
+        )
         return target_slot, city
 
     def _build_user_profile_card(self, user_id: str, other_memories: list = None) -> str:

@@ -1,9 +1,11 @@
+import json
 import os
 import shutil
 import sys
 import tempfile
 import unittest
 import uuid
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
@@ -335,6 +337,135 @@ class MemoryManagerTests(unittest.TestCase):
         manager = self.make_manager()
         self.assertEqual(manager.get_all_memories("u1"), [])
         self.assertTrue(any(p.name.startswith("memory_facts.json.broken.") for p in self.data_dir_path.iterdir()))
+
+    # ===== v3.1 记忆质量修复：真实误记不再发生 =====
+
+    def test_actual_false_memories_are_no_longer_extracted(self):
+        self.assertEqual(_extract_facts("我想先听小星姐讲讲哦"), [])
+        self.assertEqual(_extract_facts("嗯嗯，我很喜欢小星姐这样叫我"), [])
+        self.assertEqual(_extract_facts("小星姐，我准备休息了"), [])
+
+        manager = self.make_manager()
+        for text in (
+            "我想先听小星姐讲讲哦",
+            "嗯嗯，我很喜欢小星姐这样叫我",
+            "小星姐，我准备休息了",
+        ):
+            with self.subTest(text=text):
+                result = self.store_user(manager, text)
+                self.assertEqual(result["memories_added"], 0)
+        self.assertEqual(manager.get_all_memories("u1"), [])
+
+    def test_bare_wants_are_not_long_term_goals(self):
+        for text in (
+            "我想学画画",
+            "我想考研",
+            "我想吃火锅",
+            "我想休息",
+            "我准备休息了",
+            "我准备去吃饭",
+            "我打算先听小星姐讲讲",
+            "我准备睡觉了",
+            "我明天想去吃火锅",
+            "我以后想休息",
+            "我在准备休息",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(_extract_facts(text), [])
+
+    def test_explicit_plans_progress_and_future_wishes_are_stored(self):
+        cases = {
+            "我打算考研": [("goal", "考研")],
+            "我计划年底换工作": [("goal", "年底换工作")],
+            "我最近在准备期末考试": [("goal", "准备期末考试")],
+            "我在备考六级": [("goal", "备考六级")],
+            "我打算学做饭": [("goal", "学做饭")],
+            "我以后想当画家": [("goal", "当画家")],
+            "我目标是考上研究生": [("goal", "考上研究生")],
+            "我立志成为一名插画师": [("goal", "成为一名插画师")],
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(_extract_facts(text), expected)
+
+    def test_relational_affection_and_fragments_are_not_hobbies(self):
+        for text in (
+            "我喜欢小星姐这样叫我",
+            "我很喜欢被小星姐叫名字",
+            "我喜欢小星姐",
+            "我爱小星姐",
+            "我很喜欢和你聊天",
+            "我喜欢你做的饭",
+            "我喜欢这样",
+            "我喜欢的是",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(_extract_facts(text), [])
+        self.assertEqual(_extract_facts("我爱上了跑步"), [("hobby", "跑步")])
+        self.assertEqual(_extract_facts("我喜欢弹吉他"), [("hobby", "弹吉他")])
+        self.assertEqual(_extract_facts("我喜欢打篮球和跑步"), [("hobby", "打篮球和跑步")])
+        self.assertEqual(_extract_facts("我不喜欢香菜"), [("dislike", "香菜")])
+
+    def test_new_facts_have_recorded_time_origin_and_exact_evidence(self):
+        manager = self.make_manager()
+        before = datetime.now().astimezone().timestamp()
+        self.store_user(manager, "我打算考研")
+        after = datetime.now().astimezone().timestamp()
+
+        stored = manager._users["u1"][0]
+        self.assertEqual(stored["origin"], "user_message")
+        self.assertEqual(stored["raw"], "我打算考研")
+        self.assertTrue(before <= stored["ts"] <= after)
+        recorded = datetime.fromisoformat(stored["recorded_at"])
+        self.assertLess(abs(recorded.timestamp() - stored["ts"]), 1.0)
+
+        public = manager.get_all_memories("u1")[0]
+        self.assertEqual(public["memory"], "计划：考研")
+        self.assertEqual(public["source"], "fact")
+        self.assertEqual(public["origin"], "user_message")
+        self.assertEqual(public["recorded_at"], stored["recorded_at"])
+        self.assertEqual(public["evidence"], "我打算考研")
+        reopened = self.make_manager()
+        self.assertEqual(reopened.get_all_memories("u1"), [public])
+        raw = json.loads((self.data_dir_path / "memory_facts.json").read_text(encoding="utf-8"))
+        self.assertEqual(raw["version"], memory_module.MEMORY_STORE_VERSION)
+        self.assertEqual(raw["version"], 2)
+        self.assertEqual(raw["users"]["u1"][0]["origin"], "user_message")
+
+    def test_sources_distinguish_system_location_and_context_reply(self):
+        manager = self.make_manager()
+        self.assertTrue(manager.set_single_fact("u1", "year", "2026", raw="系统自动维护当前年份"))
+        system_item = next(x for x in manager.get_all_memories("u1") if x["slot"] == "year")
+        self.assertEqual(system_item["origin"], "system_auto")
+
+        self.assertTrue(manager.remember_location_from_text("u1", "我住在西安"))
+        loc = next(x for x in manager.get_all_memories("u1") if x["slot"] == "location")
+        self.assertEqual(loc["origin"], "user_message")
+        self.assertEqual(loc["evidence"], "我住在西安")
+
+        manager.set_single_fact("u1", "hometown", "雄安", raw="雄安", origin="user_reply")
+        home = next(x for x in manager.get_all_memories("u1") if x["slot"] == "hometown")
+        self.assertEqual(home["origin"], "user_reply")
+        self.assertTrue(datetime.fromisoformat(home["recorded_at"]))
+
+    def test_legacy_entries_get_time_and_origin_without_changing_values(self):
+        (self.data_dir_path / "memory_facts.json").write_text(json.dumps({
+            "version": 1,
+            "users": {
+                "u1": [
+                    {"id": "keep01", "slot": "hobby", "value": "画画", "raw": "我喜欢画画", "ts": 1797600000.0},
+                    {"id": "keep02", "slot": "year", "value": "2026", "raw": "系统自动维护当前年份", "ts": 1797600001.0},
+                ],
+            },
+        }, ensure_ascii=False), encoding="utf-8")
+        manager = self.make_manager()
+        items = manager.get_all_memories("u1")
+        self.assertEqual([x["memory"] for x in items], ["喜好：画画", "年份：2026"])
+        self.assertEqual(items[0]["origin"], "legacy")
+        self.assertTrue(datetime.fromisoformat(items[0]["recorded_at"]))
+        self.assertEqual(items[0]["evidence"], "我喜欢画画")
+        self.assertEqual(items[1]["origin"], "system_auto")
+        self.assertEqual(manager.get_slot_value("u1", "hobby"), "画画")
 
 
 if __name__ == "__main__":

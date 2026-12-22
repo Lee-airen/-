@@ -9,6 +9,7 @@
   - mem0 延迟导入。没装 mem0ai 时模块照样能导入，不再整模块崩溃
   - 默认只使用结构化事实层，Mem0 需要 XIAOXING_ENABLE_MEM0=1 才尝试初始化
   - 事实按"槽位"存（name/age/location/hometown/job/hobby/...），同槽位新值覆盖旧值
+  - v2 仅保存明确的稳定事实/持续计划，每条带来源 origin、记录时间 recorded_at 与原话 raw
   - 写入走 临时文件 + os.replace，避免中途崩溃写坏文件
 """
 
@@ -18,6 +19,7 @@ import re
 import threading
 import time
 import uuid
+from datetime import datetime
 from typing import Optional
 
 # ---------- mem0 可选依赖 ----------
@@ -30,6 +32,14 @@ except Exception:
 
 
 # ---------- 槽位定义 ----------
+
+MEMORY_STORE_VERSION = 2
+
+# 记忆来源：用户原话 / 用户回答追问后的补记 / 系统自动维护 / 旧版迁移。
+ORIGIN_USER_MESSAGE = "user_message"
+ORIGIN_USER_REPLY = "user_reply"
+ORIGIN_SYSTEM_AUTO = "system_auto"
+ORIGIN_LEGACY = "legacy"
 
 SLOT_LABELS = {
     "name": "名字",
@@ -51,7 +61,8 @@ SINGLE_VALUE_SLOTS = frozenset({"name", "age", "location", "hometown", "job", "y
 MULTI_VALUE_SLOTS = frozenset({"hobby", "dislike", "goal", "pet"})
 _SLOT_OPPOSITES = {"hobby": "dislike", "dislike": "hobby"}
 
-# 顺序有讲究：dislike 必须在 hobby 前面，避免"我不喜欢跑步"被当成"喜欢跑步"
+# 顺序有讲究：dislike 必须在 hobby 前面，避免"我不喜欢跑步"被当成"喜欢跑步"。
+# goal 不在这里：裸“我想……”属于即时意愿，不能直接当长期目标，由下方专用逻辑判断。
 _PATTERNS = [
     ("name", re.compile(r"我(?:的名字叫|名字是|叫)\s*([^\s，,。.！!？?；;]{1,12})")),
     ("age", re.compile(r"我(?:今年|现在)?\s*(\d{1,3})\s*岁")),
@@ -62,10 +73,32 @@ _PATTERNS = [
     ("location", re.compile(r"我在\s*([^\s，,。.！!？?；;]{1,10}?)(?:工作|上班|读书|上学|念书|生活)")),
     ("job", re.compile(r"我(?:的工作是|从事|是做|做)\s*([^\s，,。.！!？?；;]{1,16})")),
     ("dislike", re.compile(r"我(?:不喜欢|讨厌|受不了)\s*([^\s，,。.！!？?；;]{1,20})")),
-    ("hobby", re.compile(r"我(?:喜欢|热爱|超爱|爱|迷上了?)\s*([^\s，,。.！!？?；;]{1,20})")),
-    ("goal", re.compile(r"我(?:打算|计划|准备|想要|想)\s*([^\s，,。.！!？?；;]{1,24})")),
+    ("hobby", re.compile(r"我(?:喜欢|热爱|超爱|迷上了?|爱上了?|爱)\s*([^\s，,。.！!？?；;]{1,20})")),
     ("pet", re.compile(r"我(?:养了\s*(?:一只|只)?|有(?:一只|只))\s*([^\s，,。.！!？?；;]{1,12})")),
 ]
+
+# 长期目标的严格句式：明确计划、正在准备，或带有未来时间语境的愿望。
+_GOAL_PLAN_RE = re.compile(
+    r"^我(?P<aux>打算|计划|规划|决心|立志|目标是?|准备)(?P<rest>[^\s，,。.！!？?；;]{1,24})$"
+)
+_GOAL_PROGRESS_RE = re.compile(
+    r"^我在(?P<verb>准备|备考|复习|申请|找工作|求职)(?P<rest>[^\s，,。.！!？?；;]{0,22})$"
+)
+_GOAL_WISH_RE = re.compile(r"^我(?:想要|想|希望)(?:要)?(?P<rest>[^\s，,。.！!？?；;]{1,24})$")
+
+# 瞬时动作/意愿：即使前面写了“打算/计划/想”，也不应当成为长期目标。
+_TRANSIENT_GOAL_RE = re.compile(
+    r"^(?:先|现在|马上|立刻|等会(?:儿)?|待会(?:儿)?|一会儿|今晚|今天)?(?:去)?"
+    r"(?:休息|歇(?:一歇|会|一会儿)?|睡(?:觉|一觉)?|躺(?:一会)?|吃饭|喝(?:水|茶|咖啡)?|"
+    r"洗澡|洗漱|上厕所|听|讲|说|问|告诉|看(?:一看|一下)?|聊|玩(?:一会)?|打(?:一会)?游戏|"
+    r"出门|出去|回家|回去|忙(?:一下)?|缓一缓)(?:一下|一会(?:儿)?|一会儿|会儿|了)?$"
+)
+_INCOMPLETE_VALUE_ENDINGS = (
+    "这样", "那样", "这么", "那么", "的", "地", "得", "和", "跟", "与", "及",
+    "或者", "还是", "但是", "可是", "因为", "所以", "叫", "喊", "让", "被",
+    "把", "给", "对", "向", "为", "在", "是", "有", "想", "要", "觉得", "认为",
+)
+_RELATIONAL_VALUE_PREFIXES = ("小星", "知夏", "人家", "对方", "被", "让")
 
 # 检索时，query 里出现这些词就给对应槽位加权
 _SLOT_QUERY_HINTS = {
@@ -103,7 +136,7 @@ _CLAUSE_SPLIT_RE = re.compile(r"(?:[，,。.!！?？；;\n]+|但是|可是|不�
 
 _CONTRAST_PREFIXES = ("但是", "可是", "不过", "然而", "而且", "并且", "但")
 
-_CURRENT_TIME_MARKERS = ("现在", "目前", "如今", "当前")
+_CURRENT_TIME_MARKERS = ("现在", "目前", "如今", "当前", "最近")
 _PAST_TIME_MARKERS = (
     "以前", "曾经", "过去", "小时候", "那时", "当时", "之前",
     "昨天", "上周", "去年", "刚才", "刚刚", "本来",
@@ -173,6 +206,11 @@ def _clean_value(value: str) -> str:
     return value
 
 
+def _recorded_at_iso(ts: float) -> str:
+    """把记忆记录时间转成带本机时区偏移的 ISO 字符串，便于溯源和界面显示。"""
+    return datetime.fromtimestamp(float(ts)).astimezone().isoformat(timespec="seconds")
+
+
 def _strip_leading_prefixes(text: str, prefixes: tuple[str, ...]) -> str:
     """循环剥离开头的时间/连接词前缀，直到没有匹配。"""
     if not text:
@@ -196,19 +234,78 @@ def _normalize_user_clause(clause: str) -> str:
     return "我" + rest
 
 
-def _is_usable_value(value: str) -> bool:
+def _is_usable_value(value: str, slot: Optional[str] = None) -> bool:
     if not value or value in _VALUE_STOPWORDS:
         return False
     if value.startswith(_VALUE_BLOCKED_PREFIXES):
         return False
+    if slot in {"hobby", "dislike"}:
+        # “我喜欢小星姐这样叫我”“被你夸”是在表达对某人的感受，不是稳定爱好。
+        if value.startswith(_RELATIONAL_VALUE_PREFIXES):
+            return False
+        if any(name in value for name in ("小星", "知夏", "我")):
+            return False
+        if re.match(r"^(?:和|跟|与|陪)(?:你|您|小星|知夏|他|她)", value):
+            return False
+        if value.endswith(_INCOMPLETE_VALUE_ENDINGS):
+            return False
+    if slot == "goal" and not _is_durable_goal(value):
+        return False
     return True
+
+
+def _is_durable_goal(value: str) -> bool:
+    """目标必须是可持续的计划；拒绝休息、听人讲话等即时动作或不完整残句。"""
+    if not value or value in _VALUE_STOPWORDS:
+        return False
+    if value.startswith(("先", "现在", "马上", "立刻")):
+        return False
+    if value.endswith(_INCOMPLETE_VALUE_ENDINGS):
+        return False
+    if any(marker in value for marker in ("一下", "一会儿", "会儿", "等会", "待会")):
+        return False
+    # 临时吃喝玩乐/歇息不是长期目标；“打算学做饭”“计划开工作室”等仍可保存。
+    if re.match(r"^(?:去)?(?:吃|喝|玩|逛|买|看|听|聊|睡|休息|歇|躺|洗|刷|打(?:一会)?游戏|开黑)", value):
+        return False
+    return not bool(_TRANSIENT_GOAL_RE.fullmatch(value))
+
+
+def _match_goal(clause: str, has_future: bool) -> Optional[str]:
+    """返回规范化后的长期目标；裸“我想……”仅在有未来语境时接受。"""
+    match = _GOAL_PLAN_RE.fullmatch(clause)
+    if match:
+        aux = match.group("aux")
+        rest = _clean_value(match.group("rest"))
+        if aux == "准备":
+            if not _is_durable_goal(rest):
+                return None
+            value = _clean_value("准备" + rest)
+        else:
+            value = rest
+        return value if _is_durable_goal(value) else None
+
+    match = _GOAL_PROGRESS_RE.fullmatch(clause)
+    if match:
+        verb = match.group("verb")
+        rest = _clean_value(match.group("rest"))
+        if rest and not _is_durable_goal(rest):
+            return None
+        value = _clean_value(verb + rest)
+        return value if _is_durable_goal(value) else None
+
+    if has_future:
+        match = _GOAL_WISH_RE.fullmatch(clause)
+        if match:
+            value = _clean_value(match.group("rest"))
+            return value if _is_durable_goal(value) else None
+    return None
 
 
 def _is_question_clause(text: str) -> bool:
     return bool(_QUESTION_TAIL_RE.search(text) or _QUESTION_WORD_RE.search(text))
 
 
-def _match_clause(clause: str) -> tuple[bool, list[tuple[str, str]]]:
+def _match_clause(clause: str, has_future: bool = False) -> tuple[bool, list[tuple[str, str]]]:
     """返回 (结构上是否命中任一模式, 过滤后的有效事实)。"""
     matched = False
     results = []
@@ -218,11 +315,16 @@ def _match_clause(clause: str) -> tuple[bool, list[tuple[str, str]]]:
             continue
         matched = True
         value = _clean_value(match.group(1))
-        if not _is_usable_value(value):
+        if not _is_usable_value(value, slot):
             continue
         if slot == "pet" and _PET_MEASURE_ONLY_RE.fullmatch(value):
             continue
         results.append((slot, value))
+    goal = _match_goal(clause, has_future=has_future)
+    if goal:
+        matched = True
+        if _is_usable_value(goal, "goal"):
+            results.append(("goal", goal))
     return matched, results
 
 
@@ -266,7 +368,7 @@ def _extract_facts(message: str) -> list[tuple[str, str]]:
 
         if clause.startswith("我"):
             candidate = _normalize_user_clause(clause)
-            matched, matches = _match_clause(candidate)
+            matched, matches = _match_clause(candidate, has_future=has_future)
             if not matched:
                 subject_is_user = False
                 continue
@@ -278,7 +380,7 @@ def _extract_facts(message: str) -> list[tuple[str, str]]:
             if not subject_is_user:
                 continue
             candidate = _normalize_user_clause("我" + clause)
-            matched, matches = _match_clause(candidate)
+            matched, matches = _match_clause(candidate, has_future=has_future)
             if not matched:
                 subject_is_user = False
                 continue
@@ -310,7 +412,7 @@ class MemoryManager:
         self._store_path = os.path.join(self._data_dir, "memory_facts.json")
         self._lock = threading.RLock()
 
-        # 结构化事实层：{user_id: [ {id, slot, value, raw, ts}, ... ]}
+        # 结构化事实层：{user_id: [ {id, slot, value, raw, ts, origin, recorded_at}, ... ]}
         self._users: dict[str, list[dict]] = {}
         self._load()
 
@@ -396,10 +498,18 @@ class MemoryManager:
                 data = json.load(f)
             users = data.get("users", {})
             if isinstance(users, dict):
-                self._users = {
-                    uid: [item for item in items if isinstance(item, dict) and item.get("value")]
-                    for uid, items in users.items()
-                }
+                normalized = {}
+                for uid, items in users.items():
+                    if not isinstance(items, list):
+                        normalized[uid] = []
+                        continue
+                    rows = []
+                    for item in items:
+                        if not isinstance(item, dict) or not item.get("value"):
+                            continue
+                        rows.append(self._normalize_fact(item))
+                    normalized[uid] = rows
+                self._users = normalized
         except Exception as e:
             # 文件损坏：备份后从空开始，不让整个后端启动失败
             print(f"[WARN] 记忆文件损坏，已备份并重置: {e}")
@@ -409,8 +519,32 @@ class MemoryManager:
                 pass
             self._users = {}
 
+    def _normalize_fact(self, item: dict) -> dict:
+        """兼容旧版记录：缺省字段补为 legacy，保留原有 id/ts/raw 与有效性。"""
+        ts = item.get("ts")
+        if not isinstance(ts, (int, float)):
+            ts = time.time()
+        raw = item.get("raw")
+        if not isinstance(raw, str) or not raw:
+            raw = str(item.get("value") or "")
+        origin = item.get("origin")
+        if not isinstance(origin, str) or not origin:
+            origin = ORIGIN_SYSTEM_AUTO if raw == "系统自动维护当前年份" else ORIGIN_LEGACY
+        recorded_at = item.get("recorded_at")
+        if not isinstance(recorded_at, str) or not recorded_at:
+            recorded_at = _recorded_at_iso(ts)
+        return {
+            "id": str(item.get("id") or uuid.uuid4().hex[:12]),
+            "slot": str(item.get("slot") or "other"),
+            "value": str(item.get("value") or ""),
+            "raw": raw,
+            "ts": float(ts),
+            "origin": origin,
+            "recorded_at": recorded_at,
+        }
+
     def _save(self):
-        payload = {"version": 1, "users": self._users}
+        payload = {"version": MEMORY_STORE_VERSION, "users": self._users}
         tmp = self._store_path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False, indent=2)
@@ -430,7 +564,14 @@ class MemoryManager:
         latest = max(matches, key=lambda f: f.get("ts", 0))
         return latest.get("value")
 
-    def set_single_fact(self, user_id: str, slot: str, value: str, raw: str = "") -> bool:
+    def set_single_fact(
+        self,
+        user_id: str,
+        slot: str,
+        value: str,
+        raw: str = "",
+        origin: str = ORIGIN_SYSTEM_AUTO,
+    ) -> bool:
         """
         直接写入一个单值事实。
 
@@ -451,12 +592,15 @@ class MemoryManager:
                 return False
 
             facts = [f for f in facts if f["slot"] != slot]
+            stamp = time.time()
             facts.append({
                 "id": uuid.uuid4().hex[:12],
                 "slot": slot,
                 "value": value,
                 "raw": raw or value,
-                "ts": time.time(),
+                "ts": stamp,
+                "origin": origin,
+                "recorded_at": _recorded_at_iso(stamp),
             })
             self._users[user_id] = facts
             self._save()
@@ -467,7 +611,9 @@ class MemoryManager:
         locations = [value for slot, value in _extract_facts(text) if slot == "location"]
         if not locations:
             return False
-        return self.set_single_fact(user_id, "location", locations[-1], raw=text)
+        return self.set_single_fact(
+            user_id, "location", locations[-1], raw=text, origin=ORIGIN_USER_MESSAGE
+        )
 
     def remember_places_from_text(self, user_id: str, text: str) -> bool:
         """同步提取现居地和老家，供本轮对答立即使用。"""
@@ -476,7 +622,9 @@ class MemoryManager:
         for slot in ("location", "hometown"):
             values = [value for fact_slot, value in facts if fact_slot == slot]
             if values:
-                changed = self.set_single_fact(user_id, slot, values[-1], raw=text) or changed
+                changed = self.set_single_fact(
+                    user_id, slot, values[-1], raw=text, origin=ORIGIN_USER_MESSAGE
+                ) or changed
         return changed
 
     # ---------- 写入 ----------
@@ -492,6 +640,7 @@ class MemoryManager:
                 if msg.get("role") != "user":
                     continue
                 content = msg.get("content") or ""
+                stamp = time.time()
                 for slot, value in _extract_facts(content):
                     # “喜欢跑步”和“不喜欢跑步”互斥：只对完全相同的值做纠正。
                     opposite = _SLOT_OPPOSITES.get(slot)
@@ -519,7 +668,9 @@ class MemoryManager:
                         "slot": slot,
                         "value": value,
                         "raw": content,
-                        "ts": time.time(),
+                        "ts": stamp,
+                        "origin": ORIGIN_USER_MESSAGE,
+                        "recorded_at": _recorded_at_iso(stamp),
                     })
                     added += 1
                     changed = True
@@ -601,6 +752,9 @@ class MemoryManager:
                 "memory": f"{SLOT_LABELS.get(f['slot'], '信息')}：{f['value']}",
                 "slot": f["slot"],
                 "source": "fact",
+                "origin": f.get("origin", ORIGIN_LEGACY),
+                "recorded_at": f.get("recorded_at") or _recorded_at_iso(f.get("ts", time.time())),
+                "evidence": f.get("raw", ""),
             }
             for f in sorted(facts, key=lambda x: x.get("ts", 0))
         ]
