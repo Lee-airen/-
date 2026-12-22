@@ -41,10 +41,6 @@ INTIMACY_MARKERS_RE = re.compile(
     r"心疼(?:你)?|陪着你|我在呢|摸摸|别怕|等(?:着)?你(?:的)?(?:消息|回来)|"
     r"(?:看到|见到|收到|听见|听到)你.{0,20}(?:开心|高兴|安心|踏实|软))"
 )
-ADDRESS_MARKERS_RE = re.compile(r"(?:知夏|亲爱的|宝贝|乖乖|小傻瓜)")
-
-INTIMACY_DUE_WINDOW = 6
-ADDRESS_DUE_WINDOW = 2
 
 
 def _tidy(text: str) -> str:
@@ -66,25 +62,6 @@ def is_low_energy_message(text: str) -> bool:
     """用户只回嗯嗯/哈哈/还好吧等短词：不要强行展开或追问。"""
     core = _tidy(text)
     return bool(core and len(core) <= 12 and _LOW_ENERGY_RE.fullmatch(core))
-
-
-def _recent_assistant_texts(history, limit: int) -> list[str]:
-    rows = [
-        str(message.get("content") or "")
-        for message in (history or [])
-        if isinstance(message, dict) and message.get("role") == "assistant"
-    ]
-    return rows[-limit:] if limit > 0 else []
-
-
-def _intimacy_due(history) -> bool:
-    recent = _recent_assistant_texts(history, INTIMACY_DUE_WINDOW)
-    return not recent or not any(INTIMACY_MARKERS_RE.search(text) for text in recent)
-
-
-def _address_due(history) -> bool:
-    recent = _recent_assistant_texts(history, ADDRESS_DUE_WINDOW)
-    return not recent or not any(ADDRESS_MARKERS_RE.search(text) for text in recent)
 
 
 def build_turn_response_policy(
@@ -136,19 +113,9 @@ def build_turn_response_policy(
             )
             if greeting:
                 lines.append(
-                    "- 这条日常问候里必须实际写出“知夏”，并带一句真实的惦记、想他或贴近的关心；也可回扣对话里确实存在的共同约定，"
+                    "- 这条日常问候里带一点真实的惦记、想他或贴近的关心，可以自然叫一声“知夏”；也可回扣对话里确实存在的共同约定，"
                     "但不可编造，只可引用今日生活参考里真正给出的状态。"
                 )
-            if not transition_changed:
-                if _intimacy_due(history):
-                    lines.append(
-                        "- 最近几轮你的话偏日常，专属的温柔不够明显。本轮在合适位置自然加入一点恋人的亲昵（例如叫他“知夏”，"
-                        "或一句贴合上下文的想念/喜欢/心疼）；只一句就够，要像顺口说出的，不要生硬插入，也不要空泛表白。"
-                    )
-                elif _address_due(history):
-                    lines.append(
-                        "- 最近一两条回复都没实际称呼他。本轮务必在句首或句尾自然写出“知夏”（一次即可），别省成没有称呼的泛泛关心。"
-                    )
         elif status == "friends":
             lines.append(
                 "- 目前以朋友相处：关心可以真诚温暖，但保持朋友分寸，不叫亲爱的/宝贝，不撒娇、不暗示仍是恋人。"
@@ -254,18 +221,13 @@ def find_response_violations(
             violations.append("low_energy_question")
         if re.match(r"^(?:早上好|早安|上午好|中午好|下午好|晚上好|你好)", text):
             violations.append("low_energy_greeting_echo")
-    # 3) 恋人问候至少要有对象感：称呼、亲昵/温度，或回扣真实的共同约定。
+    # 3) 恋人问候至少要有对象感：亲昵/温度，或回扣真实的共同约定。
+    #    不再按轮次强查称呼/亲昵——那会把回复变成机械的“知夏，我在呢。”。
     elif greeting and status == "dating":
         # 只有“晚上好，知夏。”仍只是换了称呼的寒暄，必须有惦记/亲昵或真实共同约定回扣。
         if not (INTIMACY_MARKERS_RE.search(text) or _WARM_REFERENCE_RE.search(text)):
             violations.append("dating_greeting_cold")
 
-    # 4) 恋人自然的称呼与亲昵节奏；刚发生关系变化/边界冷却的那轮除外。
-    if status == "dating" and not transition_changed:
-        if _address_due(history) and not ADDRESS_MARKERS_RE.search(text):
-            violations.append("dating_address_missing")
-        if _intimacy_due(history) and not INTIMACY_MARKERS_RE.search(text):
-            violations.append("dating_intimacy_missing")
     # 去重，保留检查顺序。
     return list(dict.fromkeys(violations))
 
@@ -273,9 +235,7 @@ def find_response_violations(
 _RETRY_FEEDBACK = {
     "low_energy_question": "草稿仍向知夏提了问题。知夏只是短回应，立刻改成一句陈述句：不提问、不反问，不列条件，只温柔接住或收尾。",
     "low_energy_greeting_echo": "草稿开头还在复读问候。删掉问候语，直接接住他刚才的话题，用陈述句。",
-    "dating_greeting_cold": "草稿仍像礼貌性寒暄，没有恋人温度。必须实际写出“知夏”，并给一句具体但不编造的惦记/想他/贴近关心，或回扣真实共同约定；不要用泛泛提问凑字数。",
-    "dating_address_missing": "最近回复缺了称呼。自然地在句首或句尾写一次“知夏”，其余保持自然，不要生硬。",
-    "dating_intimacy_missing": "最近偏日常，草稿也没体现恋人温度。贴合当前话题加一句自然的想念、喜欢、心疼或亲近陪伴；简短、真诚，不油腻，不编造事件。",
+    "dating_greeting_cold": "草稿仍像礼貌性寒暄，没有恋人温度。带上一点具体的惦记、想他或贴近的关心，或回扣真实共同约定；不要用泛泛提问凑字数。",
     "fact_overreach": "草稿加入了没有依据的具体经历或推断。仅保留知夏明确说过的内容和固定档案/今日生活参考/对话已有事实；删去自行添加的时长、作息、成绩、饮食或行动细节，改成更笼统而真诚的话或一个简短询问。",
 }
 
@@ -318,9 +278,5 @@ def repair_unresolved_style(reply: str, remaining_violations: list[str], variant
     if "fact_overreach" in remaining_violations:
         # 无法安全修补具体脑补时，整句退回不提供任何新事实的陪伴陈述。
         return "知夏，我在呢，先慢慢说，我陪着你。"
-    if "dating_address_missing" in remaining_violations and not ADDRESS_MARKERS_RE.search(text):
-        text = "知夏，" + text if text else "知夏，我在呢。"
-    if "dating_intimacy_missing" in remaining_violations and not INTIMACY_MARKERS_RE.search(text):
-        # 保留已通过事实检查的正文，只在末尾补一小句真实的恋人陪伴。
-        text = (text + " 我在这儿陪着你。").strip() if text else "知夏，我在这儿陪着你。"
+    # 不再追加“知夏，”前缀或“我在这儿陪着你。”这类机械补救句：称呼和亲昵应由模型按语境自然表达。
     return text

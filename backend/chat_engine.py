@@ -31,9 +31,6 @@ from response_policy import (
     build_turn_response_policy,
     find_response_violations,
     repair_unresolved_style,
-    LOW_ENERGY_FALLBACKS,
-    DATING_GREETING_FALLBACKS,
-    INTIMACY_MARKERS_RE,
 )
 from boundary_guard import detect_boundary_event
 from history_store import HistoryStore
@@ -57,8 +54,8 @@ class ChatModelError(RuntimeError):
 _MODEL_TIMEOUT_SECONDS = 30.0
 _MODEL_MAX_RETRIES = 1
 
-# 句子级自检里必须当场拦下的硬约束（不能等整段结束）；
-# 缺称呼、缺恋人温度这类整段约束留到结尾统一补救。
+# 句子级自检里必须当场拦下的硬约束：编造细节、低能量追问、冷冰冰的恋人问候。
+# 称呼、亲昵这类“感觉”交给模型按语境自然表达，不再按轮次强查，也不追加机械补救句。
 _HARD_STREAM_VIOLATIONS = frozenset({
     "fact_overreach",
     "low_energy_question",
@@ -946,7 +943,7 @@ class ChatEngine:
         - 首句未通过硬约束（编造细节、低能量追问、恋人问候太冷）且还没输出任何内容时，
           关闭上游流并整段重写一次，再按句放行重写稿；
         - 已有内容在显示后，某句命中硬约束就丢弃该句，不把违规内容展示给用户；
-        - 结尾对完整回复再做一次整段检查，缺称呼/缺恋人温度时追加一句自然补救；
+        - 不对称呼、亲昵做机械补句：已说出口的内容原样保留，回复完全由模型自然组织；
         - should_stop 返回真（用户点了停止/连接断开）时立刻关闭上游流并停止生成。
         """
         messages = self._build_messages(user_id, user_message)
@@ -986,28 +983,6 @@ class ChatEngine:
             return repair_unresolved_style(
                 candidate, remaining, variant_seed=self._repair_seed(user_id)
             )
-
-        def closing_suffix() -> str:
-            """结尾整段检查的补救：已说出口的话不撤回，只补一句自然的收束。"""
-            text = "".join(emitted)
-            remaining = self._reply_quality_violations(user_id, user_message, text)
-            if not remaining:
-                return ""
-            seed = self._repair_seed(user_id)
-            parts: list[str] = []
-            if "low_energy_question" in remaining or "low_energy_greeting_echo" in remaining:
-                parts.append(LOW_ENERGY_FALLBACKS[seed % len(LOW_ENERGY_FALLBACKS)])
-            if "dating_greeting_cold" in remaining:
-                parts.append(DATING_GREETING_FALLBACKS[seed % len(DATING_GREETING_FALLBACKS)])
-            if "fact_overreach" in remaining:
-                parts.append("知夏，我在呢，先慢慢说，我陪着你。")
-            joined = " ".join(parts)
-            if "dating_address_missing" in remaining and "知夏" not in text and "知夏" not in joined:
-                parts.append("知夏，我在呢。")
-                joined = " ".join(parts)
-            if "dating_intimacy_missing" in remaining and not INTIMACY_MARKERS_RE.search(text + joined):
-                parts.append("我在这儿陪着你。")
-            return (" " + " ".join(parts)) if parts else ""
 
         def iter_candidate_sentences(candidate: str):
             sentences, tail = _split_sentences(candidate + "\n")
@@ -1075,16 +1050,10 @@ class ChatEngine:
                         emitted.append(sentence)
                         yield sentence
 
-                if not stopped:
-                    if not emitted:
-                        # 模型正常结束却没给出任何正文：沿用原来的保守兜底
-                        emitted.append(_FALLBACK_REPLY)
-                        yield _FALLBACK_REPLY
-                    else:
-                        suffix = closing_suffix()
-                        if suffix:
-                            emitted.append(suffix)
-                            yield suffix
+                if not stopped and not emitted:
+                    # 模型正常结束却没给出任何正文：沿用原来的保守兜底
+                    emitted.append(_FALLBACK_REPLY)
+                    yield _FALLBACK_REPLY
             except Exception as e:
                 # 联网/搜索失败时不给前端展示技术细节，控制台仍保留排查信息。
                 print(f"[WARN] 流式对话失败: {type(e).__name__}: {e}", flush=True)

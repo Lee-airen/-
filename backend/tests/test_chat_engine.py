@@ -1020,7 +1020,8 @@ class ChatEngineTests(unittest.TestCase):
         self.assertTrue(policy.startswith("## 本轮表达策略"))
         self.assertIn("知夏在向你问好", policy)
         self.assertIn("别做礼貌的问候复读机", policy)
-        self.assertIn("这条日常问候里必须实际写出“知夏”", policy)
+        self.assertIn("带一点真实的惦记、想他或贴近的关心", policy)
+        self.assertNotIn("必须实际写出“知夏”", policy)
         self.assertIn("恋人口吻", policy)
         self.assertIn("### 事实边界（每轮必须遵守）", policy)
         self.assertIn("不替他推断累坏了、没考好或明天要早起", policy)
@@ -1259,7 +1260,8 @@ class ChatEngineTests(unittest.TestCase):
         self.assertNotIn("一整天", streamed)
         self.assertNotIn("一整天", self.engine._get_history("u1")[-1]["content"])
 
-    def test_chat_stream_appends_natural_repair_for_missing_address(self):
+    def test_chat_stream_does_not_append_mechanical_address_repair(self):
+        """已删除结尾机械补救：模型说什么就保留什么，不再自动补“知夏，我在呢。”。"""
         self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
         chunks = [self._text_chunk("今天画了会儿画呀，挺好的。")]
         with mock.patch.object(
@@ -1267,8 +1269,9 @@ class ChatEngineTests(unittest.TestCase):
         ), mock.patch.object(self.engine, "_store_memory_async"):
             streamed = "".join(self.engine.chat_stream("u1", "今天画了会儿画"))
 
-        self.assertTrue(streamed.startswith("今天画了会儿画呀，挺好的。"))
-        self.assertIn("知夏", streamed)
+        self.assertEqual(streamed, "今天画了会儿画呀，挺好的。")
+        self.assertNotIn("知夏", streamed)
+        self.assertNotIn("我在呢", streamed)
         self.assertEqual(self.engine._get_history("u1")[-1]["content"], streamed)
 
     def test_chat_stream_failure_raises_model_error_without_history(self):

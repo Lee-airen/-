@@ -7,9 +7,7 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from response_policy import (  # noqa: E402
-    ADDRESS_DUE_WINDOW,
     DATING_GREETING_FALLBACKS,
-    INTIMACY_DUE_WINDOW,
     LOW_ENERGY_FALLBACKS,
     build_turn_response_policy,
     build_retry_instruction,
@@ -75,8 +73,8 @@ class TurnResponsePolicyTests(unittest.TestCase):
         policy = build_turn_response_policy("小星姐，中午好啊", "dating", history=[])
         self.assertIn("知夏在向你问好", policy)
         self.assertIn("别做礼貌的问候复读机", policy)
-        self.assertIn("必须实际写出“知夏”", policy)
-        self.assertIn("带一句真实的惦记、想他或贴近的关心", policy)
+        self.assertIn("带一点真实的惦记、想他或贴近的关心", policy)
+        self.assertNotIn("必须实际写出“知夏”", policy)
         self.assertNotIn("只用1句（最多2句）", policy)
 
     def test_farewell_does_not_start_new_topic_or_ask(self):
@@ -89,29 +87,20 @@ class TurnResponsePolicyTests(unittest.TestCase):
         self.assertIn("不要习惯性地每轮用问句收尾", policy)
         self.assertIn("只有确实好奇或需要确认时才问", policy)
 
-    def test_dating_intimacy_due_after_window_without_warmth(self):
-        cold_history = [assistant("那就先歇一会儿。") for _ in range(INTIMACY_DUE_WINDOW)]
-        policy = build_turn_response_policy("嗯嗯", "dating", history=cold_history)
-        self.assertIn("最近几轮你的话偏日常", policy)
-        self.assertIn("自然加入一点恋人的亲昵", policy)
-        self.assertIn("只一句就够", policy)
-        self.assertIn("不要生硬插入", policy)
-
-        warm_history = [assistant("知夏，别太累了。"), assistant("我喜欢你，知夏。")]
-        policy = build_turn_response_policy("今天还好", "dating", history=warm_history)
+    def test_no_mechanical_name_or_intimacy_cadence_in_policy(self):
+        """已删除按轮次强查称呼/亲昵的规则：普通日常回复不再被逼着叫“知夏”或表白。"""
+        cold_history = [assistant("那就先歇一会儿。") for _ in range(8)]
+        policy = build_turn_response_policy("今天还好", "dating", history=cold_history)
         self.assertNotIn("最近几轮你的话偏日常", policy)
-        self.assertNotIn("最近几条回复都没怎么称呼他", policy)
+        self.assertNotIn("最近一两条回复都没实际称呼他", policy)
+        self.assertNotIn("务必", policy)
+        self.assertIn("恋人口吻", policy)
 
-    def test_dating_uses_name_periodically_without_overrepeating(self):
-        history = [assistant("我喜欢你。")] + [assistant("那就慢慢来。") for _ in range(3)]
-        policy = build_turn_response_policy("今天还好", "dating", history=history)
-        self.assertNotIn("最近几轮你的话偏日常", policy)
-        self.assertIn("最近一两条回复都没实际称呼他", policy)
-        self.assertIn("自然写出“知夏”", policy)
-
-        named = [assistant("知夏，那就慢慢来。")]
-        policy = build_turn_response_policy("今天还好", "dating", history=named)
-        self.assertNotIn("最近几条回复都没怎么称呼他", policy)
+        # 连续多轮没有称呼、没有亲昵词，也不再被判违规或触发重写。
+        self.assertEqual(
+            find_response_violations("那就慢慢来吧。", "今天还好", "dating", history=cold_history),
+            [],
+        )
 
     def test_relationship_status_changes_tone_guidance(self):
         secret = build_turn_response_policy("今天还好", "secret_crush", history=[])
@@ -128,20 +117,12 @@ class TurnResponsePolicyTests(unittest.TestCase):
         self.assertIn("恋人口吻", dating)
         self.assertIn("不是普通陪聊或客服", dating)
 
-    def test_transition_turn_does_not_also_force_warmth_reminder(self):
-        policy = build_turn_response_policy(
-            "小星姐，我喜欢你。", "dating", history=[], transition_changed=True
-        )
-        self.assertIn("恋人口吻", policy)
-        self.assertNotIn("最近几轮你的话偏日常", policy)
-
     def test_boundary_cooldown_suppresses_intimacy_but_keeps_fact_boundary(self):
         policy = build_turn_response_policy(
             "你住几号楼", "dating", history=[], boundary_cooldown=True
         )
         self.assertIn("本轮仍处于边界保护模式", policy)
         self.assertNotIn("恋人口吻", policy)
-        self.assertNotIn("自然加入一点恋人的亲昵", policy)
         self.assertIn("事实边界", policy)
         self.assertIn("不自行添加没提供过的动作", policy)
 
@@ -196,27 +177,19 @@ class ResponseViolationTests(unittest.TestCase):
                 self.assertNotIn("low_energy_question", violations)
                 self.assertNotIn("low_energy_greeting_echo", violations)
 
-    def test_address_and_intimacy_cadence_are_enforced_only_when_due(self):
+    def test_missing_name_or_intimacy_never_flagged_regardless_of_history(self):
+        """不再按轮次强查称呼/亲昵：历史再冷也不判违规，也不会触发重写。"""
         history = [assistant("我喜欢你。")] + [assistant("那就慢慢来。") for _ in range(3)]
-        violations = find_response_violations(
-            "那就慢慢来吧。", "今天还好", "dating", history=history
-        )
-        self.assertIn("dating_address_missing", violations)
-        self.assertNotIn("dating_intimacy_missing", violations)
         self.assertEqual(
-            find_response_violations("知夏，那就慢慢来吧。", "今天还好", "dating", history=history),
+            find_response_violations("那就慢慢来吧。", "今天还好", "dating", history=history),
             [],
         )
-
-        colder = [assistant("那就慢慢来吧。") for _ in range(INTIMACY_DUE_WINDOW)]
-        v = find_response_violations("知夏，慢慢来就好。", "今天还好", "dating", history=colder)
-        self.assertIn("dating_intimacy_missing", v)
-        self.assertNotIn("dating_address_missing", v)
+        colder = [assistant("那就慢慢来吧。") for _ in range(8)]
         self.assertEqual(
-            find_response_violations("知夏，我陪着你，慢慢来。", "今天还好", "dating", history=colder),
+            find_response_violations("知夏，慢慢来就好。", "今天还好", "dating", history=colder),
             [],
         )
-        # 刚确认关系的首轮或边界冷却不强迫亲昵节奏。
+        # 刚确认关系的首轮或边界冷却同样不强求亲昵。
         self.assertEqual(
             find_response_violations(
                 "我也喜欢你，知夏。", "我喜欢你。", "dating", history=[], transition_changed=True
@@ -270,11 +243,13 @@ class ResponseViolationTests(unittest.TestCase):
         self.assertIn("知夏", repaired_greeting)
         self.assertNotIn("今天过得怎么样", repaired_greeting)
         self.assertIn("软", repaired_greeting)
-        repaired_name = repair_unresolved_style("回来啦，活动还顺利吗？", ["dating_address_missing"])
-        self.assertTrue(repaired_name.startswith("知夏，"))
-        self.assertIn("回来啦", repaired_name)
-        already = "知夏，回来啦。"
-        self.assertEqual(repair_unresolved_style(already, ["dating_address_missing"]), already)
+        # 已删除“缺称呼/缺亲昵”的机械补救：旧违规码不再改写正文，称呼由模型自然表达。
+        for text, code in (
+            ("回来啦，活动还顺利吗？", "dating_address_missing"),
+            ("回来啦。", "dating_intimacy_missing"),
+        ):
+            with self.subTest(code=code):
+                self.assertEqual(repair_unresolved_style(text, [code]), text)
         self.assertEqual(
             repair_unresolved_style("要不聊聊？", ["low_energy_question"], variant_seed=1),
             LOW_ENERGY_FALLBACKS[1],
@@ -294,9 +269,6 @@ class ResponseViolationTests(unittest.TestCase):
         self.assertIn("知夏", fact_floor)
         self.assertNotIn("一整天", fact_floor)
         self.assertNotIn("？", fact_floor)
-        intimacy = repair_unresolved_style("回来啦。", ["dating_intimacy_missing"])
-        self.assertTrue(intimacy.startswith("回来啦。"))
-        self.assertIn("陪着你", intimacy)
 
 
 if __name__ == "__main__":
