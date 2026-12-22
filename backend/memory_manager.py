@@ -35,30 +35,37 @@ except Exception:
 
 MEMORY_STORE_VERSION = 2
 
-# 记忆来源：用户原话 / 用户回答追问后的补记 / 系统自动维护 / 旧版迁移。
+# 记忆来源：用户原话 / 用户回答追问后的补记 / 系统自动维护 / 旧版迁移 / 小模型补记。
 ORIGIN_USER_MESSAGE = "user_message"
 ORIGIN_USER_REPLY = "user_reply"
 ORIGIN_SYSTEM_AUTO = "system_auto"
 ORIGIN_LEGACY = "legacy"
+ORIGIN_LLM = "llm_extract"
 
 SLOT_LABELS = {
     "name": "名字",
     "age": "年龄",
     "location": "现居地",
-    "birthday":"生日",
+    "birthday": "生日",
     "hometown": "老家",
+    "school": "学校专业",
     "job": "工作",
     "hobby": "喜好",
     "dislike": "不喜欢",
     "goal": "计划",
     "pet": "宠物",
+    "family": "亲友",
+    "recent_event": "近期事件",
+    "agreement": "约定",
     "year": "年份",
     "other": "信息",
 }
 
 # 属性类事实：单值槽位由最新陈述覆盖；多值槽位允许并存多条。
-SINGLE_VALUE_SLOTS = frozenset({"name", "age", "location", "hometown", "job", "year"})
-MULTI_VALUE_SLOTS = frozenset({"hobby", "dislike", "goal", "pet"})
+SINGLE_VALUE_SLOTS = frozenset({"name", "age", "birthday", "location", "hometown", "school", "job", "year"})
+MULTI_VALUE_SLOTS = frozenset({"hobby", "dislike", "goal", "pet", "family", "recent_event", "agreement"})
+# 带时效的槽位：到期后自动从检索和面板中消失，不再占用上下文。
+EXPIRING_SLOTS = frozenset({"recent_event", "agreement"})
 _SLOT_OPPOSITES = {"hobby": "dislike", "dislike": "hobby"}
 
 # 顺序有讲究：dislike 必须在 hobby 前面，避免"我不喜欢跑步"被当成"喜欢跑步"。
@@ -105,12 +112,17 @@ _SLOT_QUERY_HINTS = {
     "name": ["名字", "叫什么", "称呼", "谁"],
     "age": ["年龄", "多大", "几岁", "岁"],
     "location": ["住", "现居", "现在住", "目前住", "城市", "地址"],
+    "birthday": ["生日", "出生", "几月几号"],
     "hometown": ["老家", "家乡", "故乡", "祖籍", "籍贯", "哪里人", "来自"],
-    "job": ["工作", "职业", "做什么", "干嘛", "上班"],
+    "school": ["学校", "大学", "学院", "专业", "读书", "上学", "读什么"],
+    "job": ["工作", "职业", "做什么", "干嘛", "上班", "实习"],
     "hobby": ["喜欢", "爱好", "兴趣", "运动", "玩", "平时"],
     "dislike": ["不喜欢", "讨厌", "受不了"],
     "goal": ["打算", "计划", "未来", "目标", "准备"],
     "pet": ["宠物", "养", "猫", "狗"],
+    "family": ["家人", "妈妈", "爸爸", "父母", "朋友", "室友", "舍友", "同学"],
+    "recent_event": ["最近", "明天", "后天", "下周", "周末", "考试", "面试", "安排", "近期"],
+    "agreement": ["约定", "说好", "约好", "答应", "一起"],
     "year": ["年份", "今年", "哪一年", "现在", "当前", "日期", "时间", "几点"],
 }
 
@@ -247,6 +259,9 @@ def _is_usable_value(value: str, slot: Optional[str] = None) -> bool:
             return False
         if re.match(r"^(?:和|跟|与|陪)(?:你|您|小星|知夏|他|她)", value):
             return False
+        if value.endswith(_INCOMPLETE_VALUE_ENDINGS):
+            return False
+    if slot in {"school", "family", "recent_event", "agreement"}:
         if value.endswith(_INCOMPLETE_VALUE_ENDINGS):
             return False
     if slot == "goal" and not _is_durable_goal(value):
@@ -508,7 +523,7 @@ class MemoryManager:
                         if not isinstance(item, dict) or not item.get("value"):
                             continue
                         rows.append(self._normalize_fact(item))
-                    normalized[uid] = rows
+                    normalized[uid] = self._prune_expired(rows)
                 self._users = normalized
         except Exception as e:
             # 文件损坏：备份后从空开始，不让整个后端启动失败
@@ -533,7 +548,7 @@ class MemoryManager:
         recorded_at = item.get("recorded_at")
         if not isinstance(recorded_at, str) or not recorded_at:
             recorded_at = _recorded_at_iso(ts)
-        return {
+        fact = {
             "id": str(item.get("id") or uuid.uuid4().hex[:12]),
             "slot": str(item.get("slot") or "other"),
             "value": str(item.get("value") or ""),
@@ -542,6 +557,21 @@ class MemoryManager:
             "origin": origin,
             "recorded_at": recorded_at,
         }
+        expires_at = item.get("expires_at")
+        if isinstance(expires_at, (int, float)):
+            fact["expires_at"] = float(expires_at)
+        return fact
+
+    @staticmethod
+    def _is_expired(fact: dict, now: Optional[float] = None) -> bool:
+        expires_at = fact.get("expires_at")
+        if not isinstance(expires_at, (int, float)):
+            return False
+        return float(expires_at) <= (time.time() if now is None else now)
+
+    def _prune_expired(self, facts: list, now: Optional[float] = None) -> list:
+        """移除已过期的近期事件/约定，返回过滤后的列表。"""
+        return [f for f in facts if not self._is_expired(f, now)]
 
     def _save(self):
         payload = {"version": MEMORY_STORE_VERSION, "users": self._users}
@@ -555,9 +585,9 @@ class MemoryManager:
     # ---------- 单值事实（系统/地点） ----------
 
     def get_slot_value(self, user_id: str, slot: str) -> Optional[str]:
-        """返回指定槽位最新的一条值；没有则返回 None。"""
+        """返回指定槽位最新的一条值；没有或已过期则返回 None。"""
         with self._lock:
-            facts = list(self._users.get(user_id, []))
+            facts = self._prune_expired(list(self._users.get(user_id, [])))
         matches = [f for f in facts if f.get("slot") == slot]
         if not matches:
             return None
@@ -629,12 +659,59 @@ class MemoryManager:
 
     # ---------- 写入 ----------
 
+    def _apply_fact(self, facts: list, slot: str, value: str, raw: str,
+                    origin: str, stamp: float, expires_at: Optional[float] = None) -> tuple:
+        """把一条事实合并进 facts 列表（原地修改），返回 (新增条数, 是否有变化)。"""
+        changed = False
+        # “喜欢跑步”和“不喜欢跑步”互斥：只对完全相同的值做纠正。
+        opposite = _SLOT_OPPOSITES.get(slot)
+        if opposite:
+            before = len(facts)
+            facts[:] = [
+                f for f in facts
+                if not (f["slot"] == opposite and f["value"] == value)
+            ]
+            if len(facts) != before:
+                changed = True
+
+        existing = next((f for f in facts if f["slot"] == slot and f["value"] == value), None)
+        if existing is not None:
+            # 同值：如果这次带了更晚的过期时间（例如考试改期），刷新有效期与原话
+            if expires_at and float(expires_at) > float(existing.get("expires_at") or 0):
+                existing["expires_at"] = float(expires_at)
+                existing["raw"] = raw or existing.get("raw", "")
+                existing["recorded_at"] = _recorded_at_iso(stamp)
+                existing["ts"] = stamp
+                return 0, True
+            return 0, changed
+
+        # 单值槽位覆盖旧值；多值槽位只追加，不清空其他兴趣。
+        if slot in SINGLE_VALUE_SLOTS:
+            before = len(facts)
+            facts[:] = [f for f in facts if f["slot"] != slot]
+            if len(facts) != before:
+                changed = True
+
+        record = {
+            "id": uuid.uuid4().hex[:12],
+            "slot": slot,
+            "value": value,
+            "raw": raw,
+            "ts": stamp,
+            "origin": origin,
+            "recorded_at": _recorded_at_iso(stamp),
+        }
+        if expires_at:
+            record["expires_at"] = float(expires_at)
+        facts.append(record)
+        return 1, True
+
     def store_facts(self, user_id: str, messages: list[dict]) -> dict:
         """只处理结构化事实层，供对话结束时同步落盘。"""
         added = 0
         changed = False
         with self._lock:
-            facts = self._users.setdefault(user_id, [])
+            facts = self._prune_expired(self._users.setdefault(user_id, []))
 
             for msg in messages or []:
                 if msg.get("role") != "user":
@@ -642,42 +719,53 @@ class MemoryManager:
                 content = msg.get("content") or ""
                 stamp = time.time()
                 for slot, value in _extract_facts(content):
-                    # “喜欢跑步”和“不喜欢跑步”互斥：只对完全相同的值做纠正。
-                    opposite = _SLOT_OPPOSITES.get(slot)
-                    if opposite:
-                        before = len(facts)
-                        facts = [
-                            f for f in facts
-                            if not (f["slot"] == opposite and f["value"] == value)
-                        ]
-                        if len(facts) != before:
-                            changed = True
-
-                    if any(f["slot"] == slot and f["value"] == value for f in facts):
-                        continue
-
-                    # 单值槽位覆盖旧值；多值槽位只追加，不清空其他兴趣。
-                    if slot in SINGLE_VALUE_SLOTS:
-                        before = len(facts)
-                        facts = [f for f in facts if f["slot"] != slot]
-                        if len(facts) != before:
-                            changed = True
-
-                    facts.append({
-                        "id": uuid.uuid4().hex[:12],
-                        "slot": slot,
-                        "value": value,
-                        "raw": content,
-                        "ts": stamp,
-                        "origin": ORIGIN_USER_MESSAGE,
-                        "recorded_at": _recorded_at_iso(stamp),
-                    })
-                    added += 1
-                    changed = True
+                    count, did_change = self._apply_fact(
+                        facts, slot, value, content, ORIGIN_USER_MESSAGE, stamp
+                    )
+                    added += count
+                    changed = changed or did_change
 
             if len(facts) > self.MAX_FACTS_PER_USER:
                 facts = sorted(facts, key=lambda f: f.get("ts", 0))[-self.MAX_FACTS_PER_USER:]
+            facts = self._prune_expired(facts)
             self._users[user_id] = facts
+            if changed:
+                self._save()
+
+        return {"status": "ok", "memories_added": added}
+
+    def store_llm_facts(self, user_id: str, facts: list, raw: str = "") -> dict:
+        """写入小模型抽取的事实（只含 high 置信），与规则层共用去重/覆盖规则。
+
+        facts: [{"slot": "...", "value": "...", "expires_at": 可选时间戳}]
+        """
+        added = 0
+        changed = False
+        stamp = time.time()
+        with self._lock:
+            current = self._prune_expired(self._users.setdefault(user_id, []))
+            for item in facts or []:
+                if not isinstance(item, dict):
+                    continue
+                slot = str(item.get("slot") or "").strip()
+                value = _clean_value(item.get("value"))
+                if slot not in SLOT_LABELS or slot == "year" or not value:
+                    continue
+                if not _is_usable_value(value, slot):
+                    continue
+                expires_at = item.get("expires_at")
+                if not isinstance(expires_at, (int, float)):
+                    expires_at = None
+                count, did_change = self._apply_fact(
+                    current, slot, value, raw or value, ORIGIN_LLM, stamp, expires_at=expires_at
+                )
+                added += count
+                changed = changed or did_change
+
+            if len(current) > self.MAX_FACTS_PER_USER:
+                current = sorted(current, key=lambda f: f.get("ts", 0))[-self.MAX_FACTS_PER_USER:]
+            current = self._prune_expired(current)
+            self._users[user_id] = current
             if changed:
                 self._save()
 
@@ -705,7 +793,7 @@ class MemoryManager:
     def retrieve(self, user_id: str, query: str, limit: int = 10) -> list[str]:
         """按相关度返回记忆文本"""
         with self._lock:
-            facts = list(self._users.get(user_id, []))
+            facts = self._prune_expired(list(self._users.get(user_id, [])))
 
         qb = _bigrams(query)
         scored = []
@@ -744,10 +832,11 @@ class MemoryManager:
 
     def get_all_memories(self, user_id: str) -> list[dict]:
         with self._lock:
-            facts = list(self._users.get(user_id, []))
+            facts = self._prune_expired(list(self._users.get(user_id, [])))
 
-        items = [
-            {
+        items = []
+        for f in sorted(facts, key=lambda x: x.get("ts", 0)):
+            item = {
                 "id": f["id"],
                 "memory": f"{SLOT_LABELS.get(f['slot'], '信息')}：{f['value']}",
                 "slot": f["slot"],
@@ -756,8 +845,9 @@ class MemoryManager:
                 "recorded_at": f.get("recorded_at") or _recorded_at_iso(f.get("ts", time.time())),
                 "evidence": f.get("raw", ""),
             }
-            for f in sorted(facts, key=lambda x: x.get("ts", 0))
-        ]
+            if f.get("expires_at"):
+                item["expires_at"] = f["expires_at"]
+            items.append(item)
 
         if self._mem0 is not None:
             try:

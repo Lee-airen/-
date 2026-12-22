@@ -11,7 +11,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from dotenv import load_dotenv
 
-from chat_engine import ChatEngine
+from chat_engine import ChatEngine, ChatModelError
 
 # 加载 .env 中的 API Key
 load_dotenv()
@@ -111,15 +111,24 @@ async def chat_stream(req: Request, body: ChatRequest):
         raise HTTPException(status_code=500, detail="未配置 DEEPSEEK_API_KEY")
 
     def event_generator():
-        gen = engine.chat_stream(body.user_id, body.message)
+        gen = engine.chat_stream(
+            body.user_id,
+            body.message,
+            should_stop=lambda: _is_disconnected(req),
+        )
         try:
             for token in gen:
                 # 每个 token 前检查客户端是否已断开
                 if _is_disconnected(req):
                     break
                 yield f"data: {json.dumps({'token': token}, ensure_ascii=False)}\n\n"
+        except ChatModelError:
+            # 一句都没说出口就失败：发一条错误事件，前端给出友好的“重试”入口，
+            # 不再把“我不太清楚”当成小星的话展示给用户。
+            yield f"data: {json.dumps({'error': {'code': 'model_unavailable', 'message': '模型暂时没有响应'}}, ensure_ascii=False)}\n\n"
+            return
         finally:
-            # 中断时关闭生成器，触发 chat_engine 的 finally 把半截回复落盘
+            # 中断时关闭生成器，触发 chat_engine 的 finally 把已输出的内容落盘
             gen.close()
         # 流式结束后读取当前情绪状态，避免提前缓存导致清空后的旧心情回写。
         emotion = engine.get_emotion(body.user_id)

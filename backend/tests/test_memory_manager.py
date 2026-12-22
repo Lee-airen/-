@@ -3,6 +3,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 import uuid
 from datetime import datetime
@@ -466,6 +467,103 @@ class MemoryManagerTests(unittest.TestCase):
         self.assertEqual(items[0]["evidence"], "我喜欢画画")
         self.assertEqual(items[1]["origin"], "system_auto")
         self.assertEqual(manager.get_slot_value("u1", "hobby"), "画画")
+
+
+class MemoryUpgradeTests(unittest.TestCase):
+    """P1-6：小模型补记、新槽位与近期事件/约定的过期机制。"""
+
+    def setUp(self):
+        self.data_dir_path = make_temp_dir()
+        self.addCleanup(shutil.rmtree, self.data_dir_path, True)
+        self.data_dir = str(self.data_dir_path)
+
+    def make_manager(self):
+        return MemoryManager(data_dir=self.data_dir, enable_mem0=False)
+
+    def test_llm_facts_cover_new_slots_with_origin(self):
+        manager = self.make_manager()
+        result = manager.store_llm_facts("u1", [
+            {"slot": "school", "value": "西安电子科技大学"},
+            {"slot": "family", "value": "室友叫阿哲"},
+            {"slot": "recent_event", "value": "明天考试", "expires_at": time.time() + 3600},
+            {"slot": "agreement", "value": "十一点前睡觉", "expires_at": time.time() + 7200},
+        ], raw="我在西电读书，室友叫阿哲，明天考试，我们约好十一点前睡觉")
+        self.assertEqual(result["memories_added"], 4)
+        items = {item["slot"]: item for item in manager.get_all_memories("u1")}
+        self.assertEqual(items["school"]["memory"], "学校专业：西安电子科技大学")
+        self.assertEqual(items["school"]["origin"], "llm_extract")
+        self.assertEqual(items["family"]["memory"], "亲友：室友叫阿哲")
+        self.assertEqual(items["recent_event"]["memory"], "近期事件：明天考试")
+        self.assertIn("expires_at", items["recent_event"])
+        self.assertEqual(items["agreement"]["memory"], "约定：十一点前睡觉")
+
+    def test_school_is_single_value_and_family_accumulates(self):
+        manager = self.make_manager()
+        manager.store_llm_facts("u1", [{"slot": "school", "value": "西安电子科技大学"}])
+        manager.store_llm_facts("u1", [{"slot": "school", "value": "西安交通大学"}])
+        manager.store_llm_facts("u1", [{"slot": "family", "value": "室友叫阿哲"}])
+        manager.store_llm_facts("u1", [{"slot": "family", "value": "妈妈是老师"}])
+        self.assertEqual(manager.get_slot_value("u1", "school"), "西安交通大学")
+        self.assertEqual(len(manager.get_all_memories("u1")), 3)
+
+    def test_expired_event_disappears_from_retrieval_and_panel(self):
+        manager = self.make_manager()
+        manager.store_llm_facts("u1", [
+            {"slot": "recent_event", "value": "昨天考试", "expires_at": time.time() - 10},
+            {"slot": "agreement", "value": "十一点前睡觉", "expires_at": time.time() + 3600},
+        ])
+        items = manager.get_all_memories("u1")
+        self.assertEqual([i["slot"] for i in items], ["agreement"])
+        self.assertEqual(manager.retrieve("u1", "考试安排"), [])
+        self.assertIn("约定：十一点前睡觉", manager.retrieve("u1", "我们的约定"))
+
+    def test_expired_fact_is_pruned_after_reload(self):
+        manager = self.make_manager()
+        manager.store_llm_facts("u1", [
+            {"slot": "recent_event", "value": "明天考试", "expires_at": time.time() + 3600},
+        ])
+        path = self.data_dir_path / "memory_facts.json"
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw["users"]["u1"][0]["expires_at"] = time.time() - 1
+        path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+
+        reopened = self.make_manager()
+        self.assertEqual(reopened.get_all_memories("u1"), [])
+        self.assertIsNone(reopened.get_slot_value("u1", "recent_event"))
+
+    def test_same_agreement_with_later_expiry_refreshes_deadline(self):
+        manager = self.make_manager()
+        manager.store_llm_facts("u1", [
+            {"slot": "agreement", "value": "十一点前睡觉", "expires_at": time.time() + 3600},
+        ])
+        later = time.time() + 7200
+        result = manager.store_llm_facts("u1", [
+            {"slot": "agreement", "value": "十一点前睡觉", "expires_at": later},
+        ])
+        items = manager.get_all_memories("u1")
+        self.assertEqual(len(items), 1)
+        self.assertAlmostEqual(items[0]["expires_at"], later, places=3)
+        self.assertEqual(result["memories_added"], 0)
+
+    def test_llm_facts_reject_year_and_unusable_values(self):
+        manager = self.make_manager()
+        result = manager.store_llm_facts("u1", [
+            {"slot": "year", "value": "2026"},
+            {"slot": "hobby", "value": "喜欢小星"},
+            {"slot": "family", "value": "你妈妈"},
+            {"slot": "school", "value": "的"},
+        ])
+        self.assertEqual(result["memories_added"], 0)
+        self.assertEqual(manager.get_all_memories("u1"), [])
+
+    def test_new_slots_are_searchable_by_query_hints(self):
+        manager = self.make_manager()
+        manager.store_llm_facts("u1", [
+            {"slot": "school", "value": "西安电子科技大学"},
+            {"slot": "family", "value": "室友叫阿哲"},
+        ])
+        self.assertIn("学校专业：西安电子科技大学", manager.retrieve("u1", "你在哪个学校读书"))
+        self.assertIn("亲友：室友叫阿哲", manager.retrieve("u1", "你室友叫什么"))
 
 
 if __name__ == "__main__":

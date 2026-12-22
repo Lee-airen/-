@@ -127,6 +127,14 @@ intensity *= 2 ** (-elapsed_hours / half_life_hours)
 - 前端 `GET /api/emotion` 初始加载，流式结束时更新；只显示“心情 · 害羞/生气/…”徽章，不展示用户情绪推断。`frontend/renderer/app.js` 的 `MOOD_LABELS` 包含后端全部 8 个 mood 标签作为回退。
 - 徽章位于标题栏下方、聊天区上方的独立 `mood-strip`，不放入可收起的 `.avatar-stage`，因此在 380×500 小窗和形象收起状态下不会遮挡首条消息或顶部入口。
 
+### 情绪 → 立绘表情联动（2026-12-22）
+
+- 立绘模式新增 6 格表情贴图（`assets/xiaoxing-expressions.png`，3 列 × 2 行：`neutral / smile / talk / surprise / sad / wink`），以淡入覆盖层显示在立绘底图之上，不改动底图。
+- `live2d.js` 的 `expressionForMood()` 负责映射：`calm` / `upset` → `neutral`（显示完整立绘）、`happy` / `gentle` → `smile`、`playful` → `wink`、`shy` → `surprise`、`worried` / `tired` → `sad`。
+- 说话中（talking 状态且未过说话时长）优先显示 `talk`（张嘴），说完回到当前心情；未知心情一律回退 `neutral`。
+- `app.js` 的 `applyEmotionMeta()` 每次更新心情时调用 `XiaoXingAvatar.setMood()`；Live2D 模型模式若模型里存在对应表情也会同步切换。
+- 表情不再按回复关键词猜测（原先的“哈哈/抱歉”正则已移除），统一由情绪系统驱动。
+
 返回元数据示例：
 
 ```json
@@ -154,6 +162,6 @@ intensity *= 2 ** (-elapsed_hours / half_life_hours)
 
 - v1 不判断复杂反讽、隐晦情绪和长文本心理状态，拿不准时宁可不判断。
 - 不主动监控用户情绪，不做心理诊断，不保存长期心理画像。
-- 不改变语音朗读和 Live2D 表现；`worried`、`tired`、`shy`、`upset` 等标签可在后续版本映射到表情或语音参数。
+- 不改变语音朗读；立绘模式已接入 6 格表情贴图，真 Live2D 模型的表情（`.exp3.json`）仍待模型接入后验证。
 - 艺术冒犯只是本地保守规则，可能漏掉隐晦讽刺或长文反讽；不会把每一种价值分歧都判成生气。它是小星的心情，不是对用户的诊断。
 - 夜间疲惫规则使用“相邻消息间隔不超过 30 分钟”作为实现层连续会话定义，后续可调整。

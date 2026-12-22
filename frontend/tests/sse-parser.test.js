@@ -44,3 +44,12 @@ test('忽略非 data 行和坏 JSON，不影响后续帧', () => {
   const result = parseSseFrames('event: message\ndata: not-json\n\ndata: {"token":"ok"}\n\n');
   assert.deepEqual(result.frames, [{ type: 'token', token: 'ok' }]);
 });
+
+test('error 帧会被识别为模型失败事件', () => {
+  const result = parseSseFrames('data: {"error":{"code":"model_unavailable","message":"模型暂时没有响应"}}\n\n');
+  assert.deepEqual(result.frames, [{
+    type: 'error',
+    code: 'model_unavailable',
+    message: '模型暂时没有响应',
+  }]);
+});

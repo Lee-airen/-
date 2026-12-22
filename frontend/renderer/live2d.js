@@ -18,6 +18,7 @@
     modelFile: 'xiaoxing.model3.json',
     vendor: {
       pixi: './vendor/pixi.min.js',
+      cubismCore: './vendor/live2dcubismcore.min.js',
       live2d: './vendor/pixi-live2d-display/cubism4.min.js'
     },
     portrait: {
@@ -41,12 +42,44 @@
   var S = {
     cfg: null, mode: 'portrait', phase: 'idle',
     inner: null, glow: null, status: null,
-    img: null, canvasEl: null,
+    img: null, canvasEl: null, exprEl: null,
     model: null, app: null,
     raf: 0, t0: 0,
     pointer: { x: 0, y: 0 }, eased: { x: 0, y: 0 },
-    lastBotCount: 0, lastBotText: '', speakingUntil: 0
+    lastBotCount: 0, lastBotText: '', speakingUntil: 0,
+    mood: 'calm', talkTimer: 0
   };
+
+  // 情绪系统 mood → 立绘表情贴图（6 格：neutral/smile/talk/surprise/sad/wink）
+  var MOOD_EXPRESSION = {
+    calm: 'neutral',
+    happy: 'smile',
+    gentle: 'smile',
+    playful: 'wink',
+    shy: 'surprise',
+    worried: 'sad',
+    tired: 'sad',
+    upset: 'neutral'
+  };
+
+  // 纯函数：心情 → 表情名；未知心情按平静处理
+  function expressionForMood(mood) {
+    return MOOD_EXPRESSION[mood] || 'neutral';
+  }
+
+  // 纯函数：表情名 → 贴图网格位置（百分比，供 background-position 使用）
+  function expressionPosition(name, grid, expressionMap) {
+    var cols = (grid && grid.cols) || 3;
+    var rows = (grid && grid.rows) || 2;
+    var map = expressionMap || {};
+    var index = Object.prototype.hasOwnProperty.call(map, name) ? map[name] : 0;
+    var col = index % cols;
+    var row = Math.floor(index / cols) % rows;
+    return {
+      x: cols > 1 ? (col * 100) / (cols - 1) : 50,
+      y: rows > 1 ? (row * 100) / (rows - 1) : 50
+    };
+  }
 
   function el(id) { return document.getElementById(id); }
   function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
@@ -118,9 +151,54 @@
     S.phase = p;
     if (S.status) S.status.textContent = label || PHASE_LABEL[p] || '待机';
     if (S.inner) S.inner.setAttribute('data-phase', p);
-    if (p === 'talking') S.speakingUntil = performance.now() + 2600;
+    if (p === 'talking') {
+      S.speakingUntil = performance.now() + 2600;
+      // 说话结束后把立绘表情从“张嘴”切回当前心情
+      clearTimeout(S.talkTimer);
+      S.talkTimer = setTimeout(function () { refreshPortraitExpression(); }, 2640);
+    }
+    refreshPortraitExpression();
   }
   var PHASE_LABEL = { idle: '待机', thinking: '思考中', talking: '说话中' };
+
+  /* ---------- 立绘表情（情绪 → 表情贴图） ---------- */
+  function isTalkingNow() {
+    return S.phase === 'talking' && performance.now() < S.speakingUntil;
+  }
+
+  // 当前该显示哪张表情：说话中优先“张嘴”，否则跟随心情
+  function currentExpressionName() {
+    if (S.phase && S.phase.indexOf('expression:') === 0) {
+      return S.phase.slice('expression:'.length);
+    }
+    if (isTalkingNow()) return 'talk';
+    return expressionForMood(S.mood);
+  }
+
+  function applyPortraitExpression(name) {
+    if (!S.exprEl || !S.cfg) return;
+    var p = expressionPosition(name, S.cfg.portrait.expressionGrid, S.cfg.portrait.expressionMap);
+    S.exprEl.style.backgroundPosition = p.x + '% ' + p.y + '%';
+    // neutral 时露出完整立绘底图；其余表情淡入胸像贴图
+    var visible = Boolean(name) && name !== 'neutral';
+    S.exprEl.classList.toggle('is-visible', visible);
+    S.exprEl.dataset.expression = name || 'neutral';
+  }
+
+  function refreshPortraitExpression() {
+    if (S.mode !== 'portrait') return;
+    applyPortraitExpression(currentExpressionName());
+  }
+
+  // 由 app.js 在情绪元数据更新时调用
+  function setMood(mood) {
+    S.mood = (typeof mood === 'string' && mood) ? mood : 'calm';
+    if (S.mode === 'live2d' && S.model) {
+      var name = expressionForMood(S.mood);
+      if (name !== 'neutral') setExpression(name);
+    }
+    refreshPortraitExpression();
+  }
 
   /* ---------- 检测并加载真 Live2D 模型 ---------- */
   function tryLoadScript(src, cb) {
@@ -132,16 +210,25 @@
   }
 
   function probeLive2D(cb) {
-    tryLoadScript(S.cfg.vendor.pixi, function (okPixi) {
-      if (!okPixi || !window.PIXI) return cb(false);
-      tryLoadScript(S.cfg.vendor.live2d, function (okL2d) {
-        if (!okL2d || !window.PIXI || !window.PIXI.live2d) return cb(false);
-        // 再探测 model3.json 是否存在
-        fetch(S.cfg.modelRoot + '/' + S.cfg.modelFile, { method: 'GET' })
-          .then(function (r) { cb(r.ok); })
-          .catch(function () { cb(false); });
+    // 先探测模型是否存在：没有 moc3 模型时直接走立绘模式，
+    // 不再每次启动都白加载 pixi / cubism 运行时（约 780KB）。
+    fetch(S.cfg.modelRoot + '/' + S.cfg.modelFile, { method: 'GET' })
+      .then(function (r) { return r.ok; })
+      .catch(function () { return false; })
+      .then(function (hasModel) {
+        if (!hasModel) return cb(false);
+        tryLoadScript(S.cfg.vendor.pixi, function (okPixi) {
+          if (!okPixi || !window.PIXI) return cb(false);
+          // Cubism 4 Core 必须在 pixi-live2d-display 之前加载
+          tryLoadScript(S.cfg.vendor.cubismCore, function (okCore) {
+            if (!okCore || !window.Live2DCubismCore) return cb(false);
+            tryLoadScript(S.cfg.vendor.live2d, function (okL2d) {
+              if (!okL2d || !window.PIXI || !window.PIXI.live2d) return cb(false);
+              cb(true);
+            });
+          });
+        });
       });
-    });
   }
 
   function startLive2D() {
@@ -215,9 +302,13 @@
     cancelAnimationFrame(S.raf);
     S.raf = requestAnimationFrame(tickPortrait);
     setPhase('idle');
+    refreshPortraitExpression();
   }
 
-  /* ---------- 表情切换（Live2D 模式用 setExpression；立绘模式仅记录） ---------- */
+  /* ---------- 表情切换 ----------
+   * Live2D 模式走 setExpression；
+   * 立绘模式直接切 6 格表情贴图（淡入覆盖底图），2 秒后回到当前心情。
+   */
   function setExpression(name) {
     if (S.mode === 'live2d' && S.model && S.model.internalModel.motionManager) {
       var mm = S.model.internalModel.motionManager;
@@ -269,9 +360,7 @@
         // 长回复说话更久：按字符数估算，最短 1.2s 最长 8s
         S.speakingUntil = performance.now() + clamp(txt.length * 55, 1200, 8000);
         setPhase('talking');
-        // 情绪关键词 → 表情
-        if (/哈哈|嘿|哟|来啦/.test(txt)) setExpression('smile');
-        else if (/抱歉|难过|担心|累/.test(txt)) setExpression('sad');
+        // 表情由情绪系统（setMood）和“说话中”状态共同决定，不再按关键词猜表情
         return;
       }
 
@@ -296,6 +385,7 @@
     S.status = el('avatar-status');
     S.img = el('avatar-portrait');
     S.canvasEl = el('avatar-canvas');
+    S.exprEl = el('avatar-expression');
     if (!S.inner) return;
 
     loadConfig(function () {
@@ -316,12 +406,17 @@
   }
 
   if (typeof window !== 'undefined') {
-    window.XiaoXingAvatar = { setPhase: setPhase, setExpression: setExpression, mode: function () { return S.mode; } };
+    window.XiaoXingAvatar = {
+      setPhase: setPhase,
+      setExpression: setExpression,
+      setMood: setMood,
+      mode: function () { return S.mode; }
+    };
   }
 
   // 单测环境：只导出纯函数，不启动 DOM 逻辑
   if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { diffChatState: diffChatState };
+    module.exports = { diffChatState: diffChatState, expressionForMood: expressionForMood, expressionPosition: expressionPosition };
   } else if (typeof document !== 'undefined') {
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
     else boot();

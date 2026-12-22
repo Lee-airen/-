@@ -120,6 +120,46 @@ test('流式 token 追加更新同一个气泡并保留消息计数', () => {
   assert.equal(reply.querySelector('.bubble').textContent, '你好');
 });
 
+test('流式失败显示友好提示，点重试复用上一条用户消息且不重复追加气泡', async () => {
+  const dom = createApp();
+  const { window } = dom;
+  const doc = window.document;
+  const calls = [];
+  window.api.startStream = async (requestId, userId, message) => {
+    calls.push({ requestId, userId, message });
+    return { ok: true };
+  };
+
+  const input = doc.getElementById('message-input');
+  input.value = '在吗';
+  window.sendMessage();
+  await tick();
+  await tick();
+  assert.equal(calls.length, 1);
+
+  window.handleStreamEvent({
+    requestId: calls[0].requestId,
+    type: 'error',
+    code: 'model_unavailable',
+    message: '模型暂时没有响应',
+  });
+
+  const errorBox = doc.querySelector('#messages .stream-error');
+  assert.ok(errorBox);
+  assert.match(errorBox.textContent, /刚才没接上/);
+  assert.equal(doc.querySelectorAll('#messages .message.user').length, 1);
+  assert.equal(doc.getElementById('typing-indicator'), null);
+
+  errorBox.querySelector('.retry-btn').click();
+  await tick();
+  await tick();
+
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].message, '在吗');
+  assert.equal(doc.querySelectorAll('#messages .message.user').length, 1);
+  assert.equal(doc.querySelector('#messages .stream-error'), null);
+});
+
 test('中文输入法组合态 Enter 不触发发送，普通 Enter 正常发送', async () => {
   const dom = createApp();
   const { window } = dom;

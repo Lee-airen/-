@@ -32,6 +32,7 @@ const MEMORY_ORIGIN_LABELS = Object.freeze({
   user_reply: '回答追问补记',
   system_auto: '系统维护',
   legacy: '旧版记录',
+  llm_extract: '小模型补记',
 });
 
 // ===== 状态管理 =====
@@ -51,6 +52,7 @@ const state = {
   streaming: null,        // { messageDiv, bubble, textNode }
   fullText: '',           // 本次已接收的完整回复
   unsubStream: null,      // 取消事件订阅的函数
+  lastUserMessage: '',    // 最近一次用户消息，失败后“重试”复用
 };
 
 // ===== DOM 元素 =====
@@ -87,6 +89,16 @@ const elements = {
 function formatMemoryRecordedAt(value) {
   const match = String(value || '').match(/^\d{4}-(\d{2})-(\d{2})T(\d{2}):(\d{2})/);
   return match ? `${match[1]}-${match[2]} ${match[3]}:${match[4]}` : '';
+}
+
+// 带时效的记忆（近期事件/约定）显示“有效至 几月几日 几点”
+function formatExpiresAt(ts) {
+  if (typeof ts !== 'number' || !Number.isFinite(ts)) return '';
+  const date = new Date(ts * 1000);
+  if (Number.isNaN(date.getTime())) return '';
+  const hh = String(date.getHours()).padStart(2, '0');
+  const mm = String(date.getMinutes()).padStart(2, '0');
+  return `${date.getMonth() + 1}月${date.getDate()}日 ${hh}:${mm}`;
 }
 
 function getTimeStr() {
@@ -218,6 +230,10 @@ function applyEmotionMeta(meta) {
   const label = meta.mood_label || MOOD_LABELS[meta.mood] || '平静';
   elements.moodBadge.textContent = `心情 · ${label}`;
   elements.moodBadge.dataset.mood = meta.mood;
+  // 情绪 → 立绘表情：形象模块可能尚未加载完成，缺失时静默跳过
+  if (window.XiaoXingAvatar && typeof window.XiaoXingAvatar.setMood === 'function') {
+    window.XiaoXingAvatar.setMood(meta.mood);
+  }
 }
 
 async function loadEmotion() {
@@ -501,17 +517,48 @@ function nextRequestId() {
   return `${Date.now()}-${state.requestId}`;
 }
 
+// 模型/网络失败时的友好提示 + 重试入口（不把技术错误直接甩给用户）
+function showStreamError(detail) {
+  const div = document.createElement('div');
+  div.className = 'message system group-start stream-error';
+  const bubble = document.createElement('div');
+  bubble.className = 'bubble';
+
+  const text = document.createElement('span');
+  text.className = 'stream-error-text';
+  text.textContent = '刚才没接上，可能是网络或服务暂时不太稳。';
+  if (detail) bubble.title = String(detail);
+  bubble.appendChild(text);
+
+  if (state.lastUserMessage) {
+    const retryBtn = document.createElement('button');
+    retryBtn.type = 'button';
+    retryBtn.className = 'retry-btn';
+    retryBtn.textContent = '重试';
+    retryBtn.addEventListener('click', () => {
+      if (state.isSending) return;
+      div.remove();
+      retryLastMessage();
+    });
+    bubble.appendChild(retryBtn);
+  }
+
+  div.appendChild(bubble);
+  elements.messages.appendChild(div);
+  scrollToBottom();
+}
+
 // 流式失败时退回非流式，保证聊天不断
 async function sendViaFallback(message) {
   try {
     const result = await window.api.sendMessage(state.userId, message);
     removeTypingIndicator();
     if (result && result.emotion) applyEmotionMeta(result.emotion);
-    if (result.error) addMessage('bot', `出错了：${result.error}`);
-    else addMessage('bot', result.reply);
+    if (result && result.error) showStreamError(result.error);
+    else addMessage('bot', (result && result.reply) || '我不太清楚');
   } catch (error) {
     removeTypingIndicator();
-    addMessage('bot', '连接失败，请确认后端服务正在运行。');
+    showStreamError(error && error.message);
   } finally {
     state.activeRequestId = null;
     state.isSending = false;
@@ -520,13 +567,11 @@ async function sendViaFallback(message) {
   }
 }
 
-async function sendMessage() {
-  const message = elements.input.value.trim();
+async function dispatchMessage(message, options = {}) {
   if (!message || state.isSending) return;
-
-  elements.input.value = '';
-  elements.input.style.height = 'auto';
-  addMessage('user', message);
+  const appendUserBubble = options.appendUserBubble !== false;
+  state.lastUserMessage = message;
+  if (appendUserBubble) addMessage('user', message);
 
   state.isSending = true;
   state.fullText = '';
@@ -542,6 +587,20 @@ async function sendMessage() {
     if (state.activeRequestId !== requestId) return;   // 已被新的流程接管
     await sendViaFallback(message);
   }
+}
+
+async function sendMessage() {
+  const message = elements.input.value.trim();
+  if (!message || state.isSending) return;
+  elements.input.value = '';
+  elements.input.style.height = 'auto';
+  dispatchMessage(message, { appendUserBubble: true });
+}
+
+// 失败后重试：复用上一条用户消息，不再追加一个重复的用户气泡
+function retryLastMessage() {
+  if (!state.lastUserMessage || state.isSending) return;
+  dispatchMessage(state.lastUserMessage, { appendUserBubble: false });
 }
 
 // 点「停止」：中断本次生成，已输出的内容保留
@@ -587,7 +646,7 @@ function handleStreamEvent(evt) {
 
     case 'error':
       finishStreaming('');
-      addMessage('bot', `出错了：${evt.message}`);
+      showStreamError(evt.message);
       break;
   }
 }
@@ -710,6 +769,7 @@ async function loadMemories() {
         '结构化事实',
         MEMORY_ORIGIN_LABELS[item.origin] || '来源未知',
         formatMemoryRecordedAt(item.recorded_at),
+        item.expires_at ? `有效至 ${formatExpiresAt(item.expires_at)}` : '',
       ].filter(Boolean);
       sourceEl.textContent = provenance.join(' · ');
       if (item.evidence) sourceEl.title = `来源原话：${item.evidence}`;

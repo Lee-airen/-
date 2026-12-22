@@ -2,6 +2,8 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
+import time
 import unittest
 import uuid
 from datetime import datetime
@@ -15,10 +17,12 @@ if str(BACKEND_DIR) not in sys.path:
 
 from chat_engine import (
     ChatEngine,
+    ChatModelError,
     _authoritative_time_text,
     _chinese_colloquial_time,
     _extract_city_reply,
     _is_pure_local_time_question,
+    _split_sentences,
     _SUMMARY_SYSTEM_PROMPT,
     _LEGACY_PERSONA_CUTOFF_TS,
     _FIXED_PERSONA_CUTOFF_TS,
@@ -71,6 +75,12 @@ class ChatEngineTests(unittest.TestCase):
         for i in range(pairs):
             n = start_pair + i
             self.engine._commit_history("u1", f"用户消息{2 * n}", f"回复{2 * n + 1}")
+
+    def _wait_summary(self, user_id="u1", timeout=5.0):
+        """等待后台摘要线程结束，避免异步断言出现竞态。"""
+        thread = self.engine._summary_threads.get(user_id)
+        if thread is not None:
+            thread.join(timeout=timeout)
 
     def test_profile_card_is_in_system_prompt_and_runtime_only_keeps_time(self):
         self.engine.memory_manager.set_single_fact("u1", "name", "林知夏")
@@ -280,6 +290,7 @@ class ChatEngineTests(unittest.TestCase):
             return_value=summary_response("新摘要"),
         ) as create:
             self.engine._history_for_model("u1")
+            self._wait_summary()
 
         prompt = create.call_args.kwargs["messages"][1]["content"]
         self.assertNotIn("小星没有现实里固定的住址", prompt)
@@ -495,6 +506,11 @@ class ChatEngineTests(unittest.TestCase):
             "create",
             return_value=summary_response("较早摘要"),
         ) as create:
+            # 摘要改到后台线程：本轮先用最近 40 条原文兜底（是否已写完取决于线程调度）
+            _, pending = self.engine._history_for_model("u1")
+            self.assertEqual(len(pending), 40)
+            self._wait_summary()
+            # 摘要完成后下一轮生效
             summary, pending = self.engine._history_for_model("u1")
 
         self.assertEqual(summary, "较早摘要")
@@ -519,6 +535,8 @@ class ChatEngineTests(unittest.TestCase):
             "create",
             return_value=summary_response("较早摘要"),
         ):
+            self.engine._history_for_model("u1")
+            self._wait_summary()
             messages = self.engine._build_messages("u1", "继续")
 
         summary_index = next(
@@ -539,7 +557,10 @@ class ChatEngineTests(unittest.TestCase):
             side_effect=[summary_response("摘要一"), summary_response("摘要二")],
         ) as create:
             self.engine._history_for_model("u1")
+            self._wait_summary()
             self._seed_history(10, start_pair=30)
+            self.engine._history_for_model("u1")
+            self._wait_summary()
             summary, pending = self.engine._history_for_model("u1")
 
         self.assertEqual(summary, "摘要二")
@@ -558,7 +579,10 @@ class ChatEngineTests(unittest.TestCase):
             side_effect=[summary_response("旧摘要"), RuntimeError("summary down")],
         ):
             self.engine._history_for_model("u1")
+            self._wait_summary()
             self._seed_history(10, start_pair=30)
+            self.engine._history_for_model("u1")
+            self._wait_summary()
             messages = self.engine._build_messages("u1", "继续")
 
         self.assertEqual(self.engine._summary_store.get("u1")["summary"], "旧摘要")
@@ -579,6 +603,7 @@ class ChatEngineTests(unittest.TestCase):
             return_value=summary_response("较早摘要"),
         ):
             self.engine._history_for_model("u1")
+            self._wait_summary()
 
         self.assertIsNotNone(self.engine._summary_store.get("u1"))
         self.engine.clear_history("u1")
@@ -1145,6 +1170,195 @@ class ChatEngineTests(unittest.TestCase):
         self.assertEqual(reply, "知夏，我在呢，先慢慢说，我陪着你。")
         self.assertNotIn("一整天", reply)
         self.assertEqual(self.engine._get_history("u1")[-1]["content"], reply)
+
+    # ===== 流式增量、真中断、超时重试、摘要异步与小模型记忆补记 =====
+
+    @staticmethod
+    def _text_chunk(text):
+        return SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=text))])
+
+    def test_split_sentences_keeps_newline_separate_from_punctuation(self):
+        sentences, rest = _split_sentences("知夏，晚上好呀。看到你消息，我心里就软下来了。\n下一句")
+        self.assertEqual(sentences, ["知夏，晚上好呀。", "看到你消息，我心里就软下来了。", "\n"])
+        self.assertEqual(rest, "下一句")
+
+    def test_model_client_sets_timeout_and_retry_limits(self):
+        self.assertEqual(self.engine.client.timeout, 30.0)
+        self.assertEqual(self.engine.client.max_retries, 1)
+
+    def test_chat_stream_yields_first_sentence_before_upstream_finishes(self):
+        gate = threading.Event()
+
+        def fake_stream():
+            yield self._text_chunk("知夏，我在呢。")
+            if not gate.wait(timeout=3):
+                raise AssertionError("消费者没有在首句到达时立刻收到内容")
+            yield self._text_chunk("慢慢说，我听着。")
+
+        with mock.patch.object(
+            self.engine.client.chat.completions, "create", return_value=fake_stream()
+        ), mock.patch.object(self.engine, "_store_memory_async"):
+            stream = self.engine.chat_stream("u1", "我回来了")
+            first = next(stream)          # 上游还没结束，第一句就应该已经吐出来
+            gate.set()
+            rest = "".join(stream)
+
+        self.assertEqual(first, "知夏，我在呢。")
+        self.assertEqual(first + rest, "知夏，我在呢。慢慢说，我听着。")
+
+    def test_chat_stream_stops_and_closes_upstream_when_should_stop(self):
+        class FakeStream:
+            def __init__(self):
+                self.closed = False
+                self.chunks = [
+                    self._chunk("第一句。"),
+                    self._chunk("第二句。"),
+                    self._chunk("第三句。"),
+                ]
+
+            @staticmethod
+            def _chunk(text):
+                return SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=text))])
+
+            def __iter__(self):
+                return iter(self.chunks)
+
+            def close(self):
+                self.closed = True
+
+        fake = FakeStream()
+        checks = {"count": 0}
+
+        def should_stop():
+            checks["count"] += 1
+            return checks["count"] >= 2   # 第二块到达前用户点了停止
+
+        with mock.patch.object(
+            self.engine.client.chat.completions, "create", return_value=fake
+        ), mock.patch.object(self.engine, "_store_memory_async"):
+            streamed = list(self.engine.chat_stream("u1", "我回来了", should_stop=should_stop))
+
+        self.assertTrue(fake.closed)
+        self.assertEqual("".join(streamed), "第一句。")
+        history = self.engine._get_history("u1")
+        self.assertEqual(history[-2]["content"], "我回来了")
+        self.assertEqual(history[-1]["content"], "第一句。")
+
+    def test_chat_stream_drops_midstream_fact_overreach_sentence(self):
+        chunks = [
+            self._text_chunk("回来啦。"),
+            self._text_chunk("活动一整天挺耗神的吧。"),
+            self._text_chunk("先歇会儿。"),
+        ]
+        with mock.patch.object(
+            self.engine.client.chat.completions, "create", return_value=iter(chunks)
+        ), mock.patch.object(self.engine, "_store_memory_async"):
+            streamed = "".join(self.engine.chat_stream("u1", "小星姐，我回来了。"))
+
+        self.assertEqual(streamed, "回来啦。先歇会儿。")
+        self.assertNotIn("一整天", streamed)
+        self.assertNotIn("一整天", self.engine._get_history("u1")[-1]["content"])
+
+    def test_chat_stream_appends_natural_repair_for_missing_address(self):
+        self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
+        chunks = [self._text_chunk("今天画了会儿画呀，挺好的。")]
+        with mock.patch.object(
+            self.engine.client.chat.completions, "create", return_value=iter(chunks)
+        ), mock.patch.object(self.engine, "_store_memory_async"):
+            streamed = "".join(self.engine.chat_stream("u1", "今天画了会儿画"))
+
+        self.assertTrue(streamed.startswith("今天画了会儿画呀，挺好的。"))
+        self.assertIn("知夏", streamed)
+        self.assertEqual(self.engine._get_history("u1")[-1]["content"], streamed)
+
+    def test_chat_stream_failure_raises_model_error_without_history(self):
+        with mock.patch.object(
+            self.engine.client.chat.completions, "create", side_effect=RuntimeError("network down")
+        ):
+            with self.assertRaises(ChatModelError) as ctx:
+                list(self.engine.chat_stream("u1", "最近有什么新闻"))
+
+        self.assertEqual(ctx.exception.code, "model_unavailable")
+        self.assertEqual(self.engine._get_history("u1"), [])
+
+    def test_summary_update_runs_in_background_without_blocking(self):
+        self._seed_history(30)
+        release = threading.Event()
+        started = threading.Event()
+
+        def slow_create(**kwargs):
+            started.set()
+            release.wait(timeout=3)
+            return summary_response("后台摘要")
+
+        with mock.patch.object(self.engine.client.chat.completions, "create", side_effect=slow_create):
+            summary, pending = self.engine._history_for_model("u1")   # 不被摘要阻塞
+            self.assertTrue(started.wait(timeout=2))
+            self.assertEqual(summary, "")
+            self.assertEqual(len(pending), 40)
+            self.assertIsNone(self.engine._summary_store.get("u1"))
+            release.set()
+            self._wait_summary()
+
+        self.assertEqual(self.engine._summary_store.get("u1")["summary"], "后台摘要")
+
+    def test_summary_in_flight_is_discarded_after_clear_history(self):
+        self._seed_history(30)
+        release = threading.Event()
+        started = threading.Event()
+
+        def slow_create(**kwargs):
+            started.set()
+            release.wait(timeout=3)
+            return summary_response("过期摘要")
+
+        with mock.patch.object(self.engine.client.chat.completions, "create", side_effect=slow_create):
+            self.engine._history_for_model("u1")
+            self.assertTrue(started.wait(timeout=2))
+            self.engine.clear_history("u1")
+            release.set()
+            self._wait_summary()
+
+        self.assertIsNone(self.engine._summary_store.get("u1"))
+
+    def test_llm_fact_extraction_runs_async_for_candidate_message(self):
+        done = threading.Event()
+
+        def fake_extractor(message):
+            done.set()
+            return [{"slot": "school", "value": "西安电子科技大学", "confidence": "high"}]
+
+        self.engine._fact_extractor_override = fake_extractor
+        self.engine._store_memory_async("u1", "我在西安电子科技大学读书", "真好")
+        self.assertTrue(done.wait(timeout=2))
+
+        deadline = time.time() + 2
+        while time.time() < deadline:
+            if self.engine.memory_manager.get_slot_value("u1", "school"):
+                break
+            time.sleep(0.01)
+
+        self.assertEqual(
+            self.engine.memory_manager.get_slot_value("u1", "school"), "西安电子科技大学"
+        )
+        school = next(
+            item for item in self.engine.memory_manager.get_all_memories("u1")
+            if item["slot"] == "school"
+        )
+        self.assertEqual(school["origin"], "llm_extract")
+
+    def test_llm_fact_extraction_skipped_for_greeting(self):
+        called = []
+
+        def fake_extractor(message):
+            called.append(message)
+            return []
+
+        self.engine._fact_extractor_override = fake_extractor
+        with mock.patch("chat_engine.threading.Thread") as thread_cls:
+            self.engine._store_memory_async("u1", "你好", "你好呀")
+        thread_cls.assert_not_called()
+        self.assertEqual(called, [])
 
 
 if __name__ == "__main__":

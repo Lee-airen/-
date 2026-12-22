@@ -31,13 +31,77 @@ from response_policy import (
     build_turn_response_policy,
     find_response_violations,
     repair_unresolved_style,
+    LOW_ENERGY_FALLBACKS,
+    DATING_GREETING_FALLBACKS,
+    INTIMACY_MARKERS_RE,
 )
 from boundary_guard import detect_boundary_event
 from history_store import HistoryStore
 from summary_store import SummaryStore
 from settings_store import SettingsStore
 from emotion_manager import EmotionManager
+from fact_extractor import extract_facts_with_llm, memory_extraction_candidate
 import random
+
+
+class ChatModelError(RuntimeError):
+    """模型调用失败（网络/超时/服务不可用），由接口层转成前端可识别的错误事件。"""
+
+    code = "model_unavailable"
+
+    def __init__(self, detail: str = ""):
+        super().__init__(detail or self.code)
+
+
+# 模型请求的超时与重试上限：避免网络卡住时界面无限转圈
+_MODEL_TIMEOUT_SECONDS = 30.0
+_MODEL_MAX_RETRIES = 1
+
+# 句子级自检里必须当场拦下的硬约束（不能等整段结束）；
+# 缺称呼、缺恋人温度这类整段约束留到结尾统一补救。
+_HARD_STREAM_VIOLATIONS = frozenset({
+    "fact_overreach",
+    "low_energy_question",
+    "low_energy_greeting_echo",
+    "dating_greeting_cold",
+})
+
+# 句末标点（含紧跟其后的收引号/括号）作为句子边界；换行单独成界，避免把 "\n" 粘进句子
+_SENTENCE_END_RE = re.compile(r"[。！？!?…]+[”’」』）)]*|\n+")
+_SOFT_BREAK_RE = re.compile(r"[，,；;、]")
+_SENTENCE_SOFT_LIMIT = 80
+
+
+def _split_sentences(buffer: str):
+    """从流式缓冲中切出完整句子，返回 (句子列表, 剩余尾巴)。
+
+    长句迟迟没有句末标点时，在最近的逗号处先放行，避免首字等待过久。
+    """
+    sentences = []
+    rest = buffer or ""
+    while True:
+        match = _SENTENCE_END_RE.search(rest)
+        if not match:
+            break
+        sentences.append(rest[:match.end()])
+        rest = rest[match.end():]
+    if len(rest) >= _SENTENCE_SOFT_LIMIT:
+        cuts = [m.end() for m in _SOFT_BREAK_RE.finditer(rest[:_SENTENCE_SOFT_LIMIT])]
+        if cuts:
+            cut = cuts[-1]
+            sentences.append(rest[:cut])
+            rest = rest[cut:]
+    return sentences, rest
+
+
+def _chunk_text(chunk) -> str:
+    """从流式 chunk 里取出增量文本；工具事件等非文本 chunk 返回空串。"""
+    choices = getattr(chunk, "choices", None) or []
+    if not choices:
+        return ""
+    delta = getattr(choices[0], "delta", None)
+    content = getattr(delta, "content", None)
+    return content or ""
 
 
 _WEEKDAYS_CN = "一二三四五六日"
@@ -277,12 +341,15 @@ class ChatEngine:
         model: str = "deepseek-flash",
         data_dir: str = None,
         relationship_classifier=None,
+        fact_extractor=None,
     ):
         # DeepSeek 使用 OpenAI 兼容接口
         base_url = os.getenv("DEEPSEEK_BASE_URL", "").strip() or "https://api.deepseek.com"
         self.client = OpenAI(
             api_key=api_key,
-            base_url=base_url
+            base_url=base_url,
+            timeout=_MODEL_TIMEOUT_SECONDS,
+            max_retries=_MODEL_MAX_RETRIES,
         )
         self.model = model
         self._data_dir = data_dir
@@ -292,12 +359,18 @@ class ChatEngine:
         self._summary_store = SummaryStore(data_dir=data_dir)
         self.persona_state = PersonaStateStore(data_dir=data_dir)
         self.relationship_state = RelationshipStateStore(data_dir=data_dir)
-        # 测试可注入纯函数；None 时使用项目自己的 DeepSeek 分类器。
+        # 测试可注入纯函数；None 时使用项目自己的 DeepSeek 分类器/抽取器。
         self._relationship_classifier_override = relationship_classifier
+        self._fact_extractor_override = fact_extractor
         self.settings_store = SettingsStore(data_dir=data_dir)
         self.emotion_manager = EmotionManager(data_dir=data_dir)
         self.histories: dict[str, list] = {}
         self._turn_meta: dict[str, dict] = {}
+        # 滚动摘要改为后台线程更新：记录每个用户正在跑的线程与历史代次，
+        # 防止重复触发，也防止摘要生成期间清空历史后旧摘要被写回。
+        self._summary_lock = threading.Lock()
+        self._summary_threads: dict[str, threading.Thread] = {}
+        self._history_epoch: dict[str, int] = {}
 
         # 初始化 Mem0 长期记忆
         self.memory_manager = None
@@ -371,6 +444,8 @@ class ChatEngine:
         self._summary_store.clear(user_id)
         self.persona_state.reset(user_id)
         self.emotion_manager.reset(user_id)
+        # 让仍在后台生成的旧摘要失效，避免清空后又被写回
+        self._history_epoch[user_id] = self._history_epoch.get(user_id, 0) + 1
 
     # ===== 较早对话摘要 =====
 
@@ -426,7 +501,31 @@ class ChatEngine:
             return ""
 
     def _maybe_update_summary(self, user_id: str):
-        """未摘要原文达到 60 条时，把最旧的 20 条合并进滚动摘要。"""
+        """未摘要原文达到 60 条时，在后台线程把最旧的 20 条合并进滚动摘要。
+
+        不阻塞本轮回复：摘要生成期间，模型上下文继续用最近 40 条原文兜底，
+        摘要完成后下一轮自动生效。
+        """
+        history = self._get_history(user_id)
+        _, pending = self._summary_state(user_id, history)
+        if len(pending) < _SUMMARY_TRIGGER:
+            return
+        with self._summary_lock:
+            running = self._summary_threads.get(user_id)
+            if running is not None and running.is_alive():
+                return
+            thread = threading.Thread(
+                target=self._run_summary_update,
+                args=(user_id,),
+                daemon=True,
+                name=f"summary-{user_id}",
+            )
+            self._summary_threads[user_id] = thread
+            thread.start()
+
+    def _run_summary_update(self, user_id: str):
+        """同步执行一次滚动摘要更新；由后台线程调用，测试也可直接调用等待结果。"""
+        epoch = self._history_epoch.get(user_id, 0)
         history = self._get_history(user_id)
         info, pending = self._summary_state(user_id, history)
         if len(pending) < _SUMMARY_TRIGGER:
@@ -440,6 +539,9 @@ class ChatEngine:
             return
         covered_ts = batch[-1].get("ts")
         if not isinstance(covered_ts, (int, float)):
+            return
+        if self._history_epoch.get(user_id, 0) != epoch:
+            # 摘要生成期间用户清空了历史，丢弃这次结果
             return
         self._summary_store.save(user_id, summary, covered_ts)
         print(f"  [SUM] 较早对话摘要已更新（合并 {len(batch)} 条）", flush=True)
@@ -834,47 +936,172 @@ class ChatEngine:
             self._commit_history(user_id, user_message, reply)
             return reply
 
-    def chat_stream(self, user_id: str, user_message: str):
-        """SSE 流式接口：先收集草稿，完成风格/事实自检后再分段输出最终回复。
+    def _repair_seed(self, user_id: str) -> int:
+        """兜底句的变体种子：随对话轮次和时间变化，避免每次都是同一句。"""
+        return len(self._get_history(user_id)) + int(datetime.now().timestamp() // 60)
 
-        这样低质量草稿不会先显示给用户再无法撤回；短回复的等待差异很小。
+    def chat_stream(self, user_id: str, user_message: str, should_stop=None):
+        """SSE 流式接口：边生成边做句级自检，合格句子立即放行。
+
+        - 首句未通过硬约束（编造细节、低能量追问、恋人问候太冷）且还没输出任何内容时，
+          关闭上游流并整段重写一次，再按句放行重写稿；
+        - 已有内容在显示后，某句命中硬约束就丢弃该句，不把违规内容展示给用户；
+        - 结尾对完整回复再做一次整段检查，缺称呼/缺恋人温度时追加一句自然补救；
+        - should_stop 返回真（用户点了停止/连接断开）时立刻关闭上游流并停止生成。
         """
         messages = self._build_messages(user_id, user_message)
-        full_reply = ""
+        emitted: list[str] = []
+        stopped = False
+        failed_empty = False
+        retry_used = False
+        upstream = None
+
+        def stop_requested() -> bool:
+            try:
+                return bool(should_stop and should_stop())
+            except Exception:
+                return False
+
+        def close_upstream():
+            nonlocal upstream
+            if upstream is not None:
+                close = getattr(upstream, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:
+                        pass
+                upstream = None
+
+        def hard_violations(text: str) -> list:
+            return [
+                code for code in self._reply_quality_violations(user_id, user_message, text)
+                if code in _HARD_STREAM_VIOLATIONS
+            ]
+
+        def repaired_candidate(candidate: str, violations: list) -> str:
+            remaining = hard_violations(candidate)
+            if not remaining:
+                return candidate
+            return repair_unresolved_style(
+                candidate, remaining, variant_seed=self._repair_seed(user_id)
+            )
+
+        def closing_suffix() -> str:
+            """结尾整段检查的补救：已说出口的话不撤回，只补一句自然的收束。"""
+            text = "".join(emitted)
+            remaining = self._reply_quality_violations(user_id, user_message, text)
+            if not remaining:
+                return ""
+            seed = self._repair_seed(user_id)
+            parts: list[str] = []
+            if "low_energy_question" in remaining or "low_energy_greeting_echo" in remaining:
+                parts.append(LOW_ENERGY_FALLBACKS[seed % len(LOW_ENERGY_FALLBACKS)])
+            if "dating_greeting_cold" in remaining:
+                parts.append(DATING_GREETING_FALLBACKS[seed % len(DATING_GREETING_FALLBACKS)])
+            if "fact_overreach" in remaining:
+                parts.append("知夏，我在呢，先慢慢说，我陪着你。")
+            joined = " ".join(parts)
+            if "dating_address_missing" in remaining and "知夏" not in text and "知夏" not in joined:
+                parts.append("知夏，我在呢。")
+                joined = " ".join(parts)
+            if "dating_intimacy_missing" in remaining and not INTIMACY_MARKERS_RE.search(text + joined):
+                parts.append("我在这儿陪着你。")
+            return (" " + " ".join(parts)) if parts else ""
+
+        def iter_candidate_sentences(candidate: str):
+            sentences, tail = _split_sentences(candidate + "\n")
+            for sentence in sentences:
+                if sentence.strip():
+                    yield sentence
+            if tail.strip():
+                yield tail
 
         try:
             try:
-                response = self.client.chat.completions.create(
+                upstream = self.client.chat.completions.create(
                     **self._completion_kwargs(messages, user_message, stream=True)
                 )
-                for chunk in response:
-                    if chunk.choices and chunk.choices[0].delta.content:
-                        full_reply += chunk.choices[0].delta.content
+                buffer = ""
+                raw_draft = ""
+                retry_violations: list = []
+                for chunk in upstream:
+                    if stop_requested():
+                        stopped = True
+                        break
+                    piece = _chunk_text(chunk)
+                    if not piece:
+                        continue
+                    raw_draft += piece
+                    buffer += piece
+                    sentences, buffer = _split_sentences(buffer)
+                    for sentence in sentences:
+                        if not sentence.strip():
+                            continue
+                        current = "".join(emitted)
+                        violations = hard_violations(current + sentence)
+                        if violations and not current and not retry_used:
+                            retry_used = True
+                            retry_violations = violations
+                            break
+                        if violations:
+                            # 已有内容在显示：丢弃这句违规内容，不展示给用户
+                            continue
+                        emitted.append(sentence)
+                        yield sentence
+                    if retry_violations:
+                        break
+                close_upstream()
+
+                if retry_violations:
+                    # 首句就被否决：整段重写一次，再把重写稿按句放行
+                    retried = self._retry_reply_for_quality(messages, user_message, retry_violations)
+                    candidate = repaired_candidate(retried or raw_draft, retry_violations)
+                    for sentence in iter_candidate_sentences(candidate):
+                        if stop_requested():
+                            stopped = True
+                            break
+                        emitted.append(sentence)
+                        yield sentence
+                elif not stopped and buffer.strip():
+                    sentence = buffer
+                    current = "".join(emitted)
+                    violations = hard_violations(current + sentence)
+                    if violations and not current:
+                        for part in iter_candidate_sentences(repaired_candidate(sentence, violations)):
+                            emitted.append(part)
+                            yield part
+                    elif not violations:
+                        emitted.append(sentence)
+                        yield sentence
+
+                if not stopped:
+                    if not emitted:
+                        # 模型正常结束却没给出任何正文：沿用原来的保守兜底
+                        emitted.append(_FALLBACK_REPLY)
+                        yield _FALLBACK_REPLY
+                    else:
+                        suffix = closing_suffix()
+                        if suffix:
+                            emitted.append(suffix)
+                            yield suffix
             except Exception as e:
                 # 联网/搜索失败时不给前端展示技术细节，控制台仍保留排查信息。
-                print(f"[WARN] 流式对话失败: {e}", flush=True)
-
-            if not full_reply:
-                full_reply = _FALLBACK_REPLY
-            else:
-                violations = self._reply_quality_violations(user_id, user_message, full_reply)
-                if violations:
-                    retried = self._retry_reply_for_quality(messages, user_message, violations)
-                    candidate = retried or full_reply
-                    remaining = self._reply_quality_violations(user_id, user_message, candidate)
-                    full_reply = repair_unresolved_style(
-                        candidate, remaining,
-                        variant_seed=len(self._get_history(user_id)) + int(datetime.now().timestamp() // 60),
-                    )
-
-            # SSE 接口与前端协议不变；先完成首稿自检/定向重写，再按小段发送最终版本。
-            for piece in self._reply_chunks(full_reply):
-                yield piece
+                print(f"[WARN] 流式对话失败: {type(e).__name__}: {e}", flush=True)
+                close_upstream()
+                if not emitted:
+                    # 一句都没说出口就失败：不把“我不太清楚”当成小星的话写进历史，
+                    # 由接口层发出错误事件，前端给出“重试”入口。
+                    failed_empty = True
+                    raise ChatModelError(str(e)) from e
         finally:
-            # 正常结束、报错或停止都落盘最终（或已有）回复，保证历史成对。
-            self._commit_history(user_id, user_message, full_reply)
-            self._store_memory_sync(user_id, user_message, full_reply)
-            self._store_memory_async(user_id, user_message, full_reply)
+            close_upstream()
+            if not failed_empty:
+                # 正常结束、部分输出或用户停止：把实际说出口的内容成对落盘。
+                final_text = "".join(emitted)
+                self._commit_history(user_id, user_message, final_text)
+                self._store_memory_sync(user_id, user_message, final_text)
+                self._store_memory_async(user_id, user_message, final_text)
 
     # ===== 记忆存储 =====
 
@@ -896,9 +1123,45 @@ class ChatEngine:
         except Exception as e:
             print(f"  记忆存储失败: {e}", flush=True)
 
+    def _extract_memories_with_llm(self, user_id: str, user_message: str) -> list:
+        """候选门控后的小模型记忆抽取；测试可注入 fact_extractor 替换。"""
+        if self._fact_extractor_override is not None:
+            return self._fact_extractor_override(user_message) or []
+        existing = []
+        if self.memory_manager:
+            try:
+                existing = self.memory_manager.get_all_memories(user_id)
+            except Exception:
+                existing = []
+        return extract_facts_with_llm(
+            self.client,
+            self.model,
+            user_message,
+            existing_facts=[item.get("memory", "") for item in existing][:30],
+        )
+
+    def _store_llm_facts_task(self, user_id: str, user_msg: str):
+        """后台线程：小模型抽取补记长期记忆，失败只打日志不影响聊天。"""
+        if not self.memory_manager:
+            return
+        try:
+            facts = self._extract_memories_with_llm(user_id, user_msg)
+            if not facts:
+                return
+            result = self.memory_manager.store_llm_facts(user_id, facts, raw=user_msg)
+            if result.get("memories_added", 0) > 0:
+                print(f"  [MEM] 小模型补记记忆: +{result['memories_added']} 条", flush=True)
+        except Exception as e:
+            print(f"[WARN] 小模型记忆抽取失败（规则层不受影响）: {type(e).__name__}: {e}", flush=True)
+
     def _store_memory_async(self, user_id: str, user_msg: str, bot_reply: str):
-        """仅异步写入可选的 Mem0 语义层；未启用时不创建线程。"""
-        if not self.memory_manager or self.memory_manager.mode != "mem0":
+        """后台异步写入：可选的 Mem0 语义层 + 候选门控的小模型记忆补记。
+
+        两者都没触发时不创建线程，避免每轮都起线程。
+        """
+        use_mem0 = bool(self.memory_manager and self.memory_manager.mode == "mem0")
+        use_llm = bool(self.memory_manager and memory_extraction_candidate(user_msg))
+        if not use_mem0 and not use_llm:
             return
 
         messages = [
@@ -907,15 +1170,18 @@ class ChatEngine:
         ]
 
         def _do_store():
-            try:
-                result = self.memory_manager.store_semantic(
-                    user_id=user_id,
-                    messages=messages,
-                )
-                if result.get("status") == "error":
-                    print("  [MEM] Mem0 语义写入失败，结构化事实已保存", flush=True)
-            except Exception as e:
-                print(f"  Mem0 语义写入失败: {e}", flush=True)
+            if use_mem0:
+                try:
+                    result = self.memory_manager.store_semantic(
+                        user_id=user_id,
+                        messages=messages,
+                    )
+                    if result.get("status") == "error":
+                        print("  [MEM] Mem0 语义写入失败，结构化事实已保存", flush=True)
+                except Exception as e:
+                    print(f"  Mem0 语义写入失败: {e}", flush=True)
+            if use_llm:
+                self._store_llm_facts_task(user_id, user_msg)
 
         thread = threading.Thread(target=_do_store, daemon=True)
         thread.start()

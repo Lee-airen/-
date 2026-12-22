@@ -43,6 +43,13 @@ function parseSseFrames(buffer) {
         const frame = { type: 'done' };
         if (obj.meta !== undefined) frame.meta = obj.meta;
         frames.push(frame);
+      } else if (obj && obj.error) {
+        // 模型调用失败等错误事件：交给渲染进程显示友好提示与“重试”
+        frames.push({
+          type: 'error',
+          code: (obj.error && obj.error.code) || 'model_unavailable',
+          message: (obj.error && obj.error.message) || '',
+        });
       } else if (obj && typeof obj.token === 'string') {
         frames.push({ type: 'token', token: obj.token });
       }

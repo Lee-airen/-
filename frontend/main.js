@@ -368,6 +368,7 @@ ipcMain.handle('chat:stream', async (event, { requestId, userId, message }) => {
     let buffer = '';
     let fullText = '';
     let gotDone = false;
+    let gotError = false;
 
     for (;;) {
       const { done, value } = await reader.read();
@@ -385,13 +386,18 @@ ipcMain.handle('chat:stream', async (event, { requestId, userId, message }) => {
         } else if (frame.type === 'done') {
           gotDone = true;
           send({ type: 'done', fullText, emotion: frame.meta || null });
+        } else if (frame.type === 'error') {
+          // 后端明确告知模型调用失败（超时/网络/服务不可用）
+          gotError = true;
+          send({ type: 'error', code: frame.code, message: frame.message });
         }
       }
     }
 
-    // 流断了却没收到 done：把已收到的内容当作结果交回去
-    if (!gotDone) send({ type: 'done', fullText });
+    // 流断了却没收到 done：把已收到的内容当作结果交回去（失败事件除外）
+    if (!gotDone && !gotError) send({ type: 'done', fullText });
 
+    if (gotError) return { ok: false, error: 'model_unavailable' };
     return { ok: true, fullText };
 
   } catch (error) {

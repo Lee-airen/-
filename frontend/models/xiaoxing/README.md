@@ -12,12 +12,17 @@ frontend/models/xiaoxing/
     └── xiaoxing_0.png        ← 分层贴图（正常 2048 或 4096 方图）
 ```
 
-## 还需要的两个运行时库（放到 renderer/vendor/）
+## 运行时库（已内置在 renderer/vendor/）
 
 ```
-frontend/renderer/vendor/pixi.min.js                 ← pixi.js v7
+frontend/renderer/vendor/pixi.min.js                       ← pixi.js v7（已内置）
+frontend/renderer/vendor/live2dcubismcore.min.js           ← 官方 Cubism 4 Core（2026-12-22 已内置）
 frontend/renderer/vendor/pixi-live2d-display/cubism4.min.js
 ```
+
+加载顺序固定为 **pixi → Cubism Core → cubism4**（Core 必须先于 cubism4 加载）。
+
+**按需加载**：启动时先 `GET` 探测本目录的 `xiaoxing.model3.json`，不存在就直接使用立绘模式（情绪表情贴图），不会再加载上面这些脚本；放入模型文件并重启后会自动切换为真 Live2D。若加载了 pixi 但 Core 缺失/加载失败，也会安全回退立绘模式。
 
 ## 必备参数 ID（模型里必须有，否则对应动效不生效）
 

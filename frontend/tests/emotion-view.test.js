@@ -126,6 +126,18 @@ test('心情徽章支持新版害羞与克制生气标签', () => {
   assert.equal(badge.dataset.mood, 'upset');
 });
 
+test('情绪元数据更新时同步通知立绘表情模块', () => {
+  const dom = createApp();
+  const { window } = dom;
+  const moods = [];
+  window.XiaoXingAvatar = { setMood: (mood) => moods.push(mood) };
+
+  window.applyEmotionMeta({ mood: 'shy', mood_label: '害羞' });
+  window.applyEmotionMeta({ mood: 'calm', mood_label: '平静' });
+
+  assert.deepEqual(moods, ['shy', 'calm']);
+});
+
 test('清空对话的确认和提示都说明固定人设与关系进展保留', async () => {
   const dom = createApp();
   const { window } = dom;
