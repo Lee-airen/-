@@ -418,7 +418,8 @@ class MemoryManagerTests(unittest.TestCase):
         self.assertEqual(stored["raw"], "我打算考研")
         self.assertTrue(before <= stored["ts"] <= after)
         recorded = datetime.fromisoformat(stored["recorded_at"])
-        self.assertLess(abs(recorded.timestamp() - stored["ts"]), 1.0)
+        # recorded_at 精确到秒（timespec="seconds"），截断误差可能接近 1 秒
+        self.assertLess(abs(recorded.timestamp() - stored["ts"]), 1.5)
 
         public = manager.get_all_memories("u1")[0]
         self.assertEqual(public["memory"], "计划：考研")

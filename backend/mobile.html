@@ -1,0 +1,546 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0F131D">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>小星 · 手机版</title>
+<style>
+  :root {
+    --bg: #0F131D;
+    --bar: #161C2B;
+    --bubble-ai: #1E2638;
+    --bubble-user: #3B4D7A;
+    --text: #F4F6FB;
+    --muted: #94A3B8;
+    --accent: #6378B8;
+    --border: rgba(255, 255, 255, 0.08);
+    --danger: #EF4444;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    display: flex; flex-direction: column; height: 100dvh; overflow: hidden;
+    background: var(--bg); color: var(--text);
+    font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+    font-size: 16px; line-height: 1.6;
+  }
+  .topbar {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: calc(10px + env(safe-area-inset-top)) 14px 10px;
+    background: var(--bar); border-bottom: 1px solid var(--border);
+    flex: 0 0 auto;
+  }
+  .title-wrap { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .avatar {
+    width: 34px; height: 34px; border-radius: 50%; flex: 0 0 auto;
+    background: linear-gradient(135deg, #6378B8, #8B6FB8);
+    display: flex; align-items: center; justify-content: center;
+    font-weight: 600; font-size: 15px; color: #fff;
+  }
+  .title { font-size: 16px; font-weight: 600; line-height: 1.2; }
+  .sub { font-size: 12px; color: var(--muted); line-height: 1.3; }
+  .top-actions { display: flex; gap: 6px; flex: 0 0 auto; }
+  .chip {
+    background: transparent; color: var(--muted); border: 1px solid var(--border);
+    border-radius: 999px; padding: 5px 11px; font-size: 13px; cursor: pointer;
+  }
+  .chip:active { background: rgba(255,255,255,0.06); }
+  .messages {
+    flex: 1 1 auto; overflow-y: auto; -webkit-overflow-scrolling: touch;
+    padding: 14px 12px 8px; display: flex; flex-direction: column; gap: 10px;
+  }
+  .row { display: flex; gap: 8px; max-width: 88%; }
+  .row.user { align-self: flex-end; flex-direction: row-reverse; }
+  .row.bot { align-self: flex-start; }
+  .bubble {
+    padding: 9px 13px; border-radius: 18px; white-space: pre-wrap; word-break: break-word;
+    font-size: 15.5px; line-height: 1.62; user-select: text;
+  }
+  .row.bot .bubble { background: var(--bubble-ai); border-top-left-radius: 4px; }
+  .row.user .bubble { background: var(--bubble-user); border-top-right-radius: 4px; }
+  .row.system { align-self: center; max-width: 100%; }
+  .row.system .bubble {
+    background: transparent; color: var(--muted); font-size: 12.5px; padding: 2px 8px;
+  }
+  .typing { display: inline-flex; gap: 4px; align-items: center; height: 20px; }
+  .typing i {
+    width: 6px; height: 6px; border-radius: 50%; background: var(--muted);
+    animation: blink 1.2s infinite ease-in-out;
+  }
+  .typing i:nth-child(2) { animation-delay: 0.15s; }
+  .typing i:nth-child(3) { animation-delay: 0.3s; }
+  @keyframes blink { 0%, 80%, 100% { opacity: 0.25; } 40% { opacity: 1; } }
+  .composer {
+    flex: 0 0 auto; background: var(--bar); border-top: 1px solid var(--border);
+    padding: 8px 10px calc(8px + env(safe-area-inset-bottom));
+  }
+  .input-row { display: flex; align-items: flex-end; gap: 8px; }
+  textarea {
+    flex: 1 1 auto; resize: none; border: 1px solid var(--border); border-radius: 20px;
+    background: rgba(15, 19, 29, 0.72); color: var(--text);
+    padding: 9px 14px; font: inherit; font-size: 16px; line-height: 1.45;
+    max-height: 120px; outline: none;
+  }
+  textarea:focus { border-color: rgba(120, 142, 208, 0.55); }
+  .send-btn {
+    flex: 0 0 auto; min-width: 62px; height: 40px; border: none; border-radius: 20px;
+    background: var(--accent); color: #fff; font: inherit; font-size: 15px; font-weight: 600;
+    cursor: pointer;
+  }
+  .send-btn.stopping { background: var(--danger); }
+  .send-btn:disabled { opacity: 0.5; }
+  .error-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.35);
+    color: #FCA5A5; border-radius: 10px; padding: 7px 10px; margin-bottom: 8px; font-size: 13.5px;
+  }
+  .error-bar button {
+    background: transparent; border: 1px solid rgba(252, 165, 165, 0.5); color: #FCA5A5;
+    border-radius: 999px; padding: 4px 12px; font-size: 13px; cursor: pointer;
+  }
+  .hidden { display: none !important; }
+  /* 记忆面板 */
+  .sheet-mask {
+    position: fixed; inset: 0; background: rgba(0, 0, 0, 0.55);
+    display: flex; align-items: flex-end; z-index: 20;
+  }
+  .sheet {
+    width: 100%; max-height: 72dvh; overflow-y: auto;
+    background: var(--bar); border-radius: 18px 18px 0 0;
+    padding: 14px 14px calc(16px + env(safe-area-inset-bottom));
+    border-top: 1px solid var(--border);
+  }
+  .sheet-head {
+    display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px;
+  }
+  .sheet-title { font-size: 15px; font-weight: 600; }
+  .mem-item {
+    padding: 9px 10px; border: 1px solid var(--border); border-radius: 10px;
+    margin-bottom: 8px; font-size: 14px;
+  }
+  .mem-meta { color: var(--muted); font-size: 11.5px; margin-top: 3px; }
+  .empty { color: var(--muted); font-size: 13.5px; text-align: center; padding: 16px 0; }
+</style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="title-wrap">
+      <div class="avatar">星</div>
+      <div>
+        <div class="title">小星</div>
+        <div class="sub" id="user-label" role="button">mobile_test</div>
+      </div>
+    </div>
+    <div class="top-actions">
+      <button class="chip" id="btn-memory" type="button">记忆</button>
+      <button class="chip" id="btn-clear" type="button">清空</button>
+    </div>
+  </header>
+
+  <main class="messages" id="messages"></main>
+
+  <footer class="composer">
+    <div class="error-bar hidden" id="error-bar">
+      <span id="error-text">刚才没接上，可能是网络或服务暂时不太稳。</span>
+      <button id="btn-retry" type="button">重试</button>
+    </div>
+    <div class="input-row">
+      <textarea id="input" rows="1" placeholder="说点什么…" enterkeyhint="send" autocomplete="off"></textarea>
+      <button class="send-btn" id="send" type="button">发送</button>
+    </div>
+  </footer>
+
+  <div class="sheet-mask hidden" id="memory-mask">
+    <div class="sheet">
+      <div class="sheet-head">
+        <span class="sheet-title">小星记住的事</span>
+        <button class="chip" id="btn-close-memory" type="button">关闭</button>
+      </div>
+      <div id="memory-list"></div>
+    </div>
+  </div>
+
+<script>
+(function () {
+  'use strict';
+
+  const params = new URLSearchParams(location.search);
+  const storage = {
+    get(key) { try { return localStorage.getItem(key) || ''; } catch (e) { return ''; } },
+    set(key, value) { try { localStorage.setItem(key, value); } catch (e) { /* 隐私模式忽略 */ } },
+  };
+
+  let token = params.get('token') || storage.get('xx_mobile_token') || '';
+  if (params.get('token')) storage.set('xx_mobile_token', token);
+  let userId = params.get('user') || storage.get('xx_mobile_user') || 'mobile_test';
+  storage.set('xx_mobile_user', userId);
+
+  const els = {
+    messages: document.getElementById('messages'),
+    input: document.getElementById('input'),
+    send: document.getElementById('send'),
+    clear: document.getElementById('btn-clear'),
+    memory: document.getElementById('btn-memory'),
+    userLabel: document.getElementById('user-label'),
+    errorBar: document.getElementById('error-bar'),
+    errorText: document.getElementById('error-text'),
+    retry: document.getElementById('btn-retry'),
+    memoryMask: document.getElementById('memory-mask'),
+    memoryList: document.getElementById('memory-list'),
+    closeMemory: document.getElementById('btn-close-memory'),
+  };
+
+  const state = {
+    isSending: false,
+    lastUserMessage: '',
+    controller: null,
+    typingEl: null,
+    currentBubble: null,
+    pendingChars: [],
+    paceTimer: null,
+    revealed: '',
+  };
+
+  // ===== 请求封装 =====
+  async function api(path, options = {}) {
+    const headers = Object.assign({ 'Content-Type': 'application/json' }, options.headers || {});
+    if (token) headers['X-Mobile-Token'] = token;
+    const res = await fetch(path, Object.assign({}, options, { headers }));
+    if (res.status === 401) {
+      const input = prompt('请输入访问口令（启动后端时设置的 XIAOXING_MOBILE_TOKEN）');
+      if (input) {
+        token = input.trim();
+        storage.set('xx_mobile_token', token);
+        return api(path, options);
+      }
+      throw new Error('unauthorized');
+    }
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    return res;
+  }
+
+  // ===== 渲染 =====
+  function scrollToBottom() {
+    els.messages.scrollTop = els.messages.scrollHeight;
+  }
+
+  function addRow(role, text) {
+    const row = document.createElement('div');
+    row.className = 'row ' + role;
+    const bubble = document.createElement('div');
+    bubble.className = 'bubble';
+    bubble.textContent = text || '';
+    row.appendChild(bubble);
+    els.messages.appendChild(row);
+    scrollToBottom();
+    return { row, bubble };
+  }
+
+  function addSystemLine(text) {
+    addRow('system', text);
+  }
+
+  function showTyping() {
+    removeTyping();
+    const { row, bubble } = addRow('bot', '');
+    bubble.innerHTML = '<span class="typing"><i></i><i></i><i></i></span>';
+    state.typingEl = row;
+  }
+
+  function removeTyping() {
+    if (state.typingEl) {
+      state.typingEl.remove();
+      state.typingEl = null;
+    }
+  }
+
+  // ===== 轻量打字节奏（与桌面端一致的“像真人”节奏） =====
+  function stopPace() {
+    if (state.paceTimer) {
+      clearTimeout(state.paceTimer);
+      state.paceTimer = null;
+    }
+  }
+
+  function resetBubbleState() {
+    stopPace();
+    state.currentBubble = null;
+    state.pendingChars = [];
+    state.revealed = '';
+  }
+
+  function ensureBubble() {
+    if (state.currentBubble) return state.currentBubble;
+    removeTyping();
+    state.currentBubble = addRow('bot', '').bubble;
+    state.revealed = '';
+    state.pendingChars = [];
+    return state.currentBubble;
+  }
+
+  function flushBubble() {
+    stopPace();
+    if (!state.currentBubble) return;
+    if (state.pendingChars.length) {
+      state.revealed += state.pendingChars.join('');
+      state.pendingChars = [];
+    }
+    state.currentBubble.textContent = state.revealed;
+    scrollToBottom();
+  }
+
+  function revealStep() {
+    if (!state.currentBubble) return;
+    const step = state.pendingChars.length > 40 ? 2 : 1;
+    for (let i = 0; i < step && state.pendingChars.length; i += 1) {
+      state.revealed += state.pendingChars.shift();
+    }
+    state.currentBubble.textContent = state.revealed;
+    scrollToBottom();
+    pumpPace();
+  }
+
+  function pumpPace() {
+    if (state.paceTimer || !state.currentBubble || !state.pendingChars.length) return;
+    const prev = state.revealed.slice(-1);
+    const backlog = state.pendingChars.length;
+    let delay = 26;
+    if (/[。！？!?…\n]/.test(prev)) delay = 240;
+    else if (/[，,、；;：:]/.test(prev)) delay = 100;
+    else if (!prev) delay = 70;
+    if (backlog > 24) delay *= 0.5;
+    state.paceTimer = setTimeout(() => {
+      state.paceTimer = null;
+      revealStep();
+    }, Math.round(delay * (0.75 + Math.random() * 0.5)));
+  }
+
+  function appendToken(tokenText) {
+    if (!tokenText) return;
+    ensureBubble();
+    state.pendingChars.push(...Array.from(tokenText));
+    pumpPace();
+  }
+
+  // ===== 错误提示 =====
+  function showError(text) {
+    els.errorText.textContent = text || '刚才没接上，可能是网络或服务暂时不太稳。';
+    els.errorBar.classList.remove('hidden');
+  }
+
+  function hideError() {
+    els.errorBar.classList.add('hidden');
+  }
+
+  // ===== 流式发送 =====
+  function setSending(on) {
+    state.isSending = on;
+    els.send.textContent = on ? '停止' : '发送';
+    els.send.classList.toggle('stopping', on);
+    els.send.disabled = false;
+  }
+
+  async function sendMessage(message, options = {}) {
+    const text = (message || '').trim();
+    if (!text || state.isSending) return;
+    hideError();
+    state.lastUserMessage = text;
+    if (options.appendUser !== false) addRow('user', text);
+
+    resetBubbleState();
+    setSending(true);
+    showTyping();
+
+    const controller = new AbortController();
+    state.controller = controller;
+    let finished = false;
+    let sawToken = false;
+
+    try {
+      const res = await api('/api/chat/stream', {
+        method: 'POST',
+        body: JSON.stringify({ user_id: userId, message: text }),
+        signal: controller.signal,
+      });
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const frames = buffer.split('\n\n');
+        buffer = frames.pop();
+        for (const frame of frames) {
+          const line = frame.split('\n').find((l) => l.startsWith('data:'));
+          if (!line) continue;
+          let payload;
+          try { payload = JSON.parse(line.slice(5).trim()); } catch (e) { continue; }
+          if (typeof payload.token === 'string') {
+            sawToken = true;
+            appendToken(payload.token);
+          } else if (payload.error) {
+            finished = true;
+            flushBubble();
+            removeTyping();
+            showError(payload.error.message || '模型暂时没有响应');
+          } else if (payload.done) {
+            finished = true;
+          }
+        }
+      }
+    } catch (error) {
+      if (error && error.name === 'AbortError') {
+        // 用户点了停止：保留已经说出口的内容
+        flushBubble();
+        if (state.currentBubble) state.currentBubble.textContent = state.revealed + ' …（已停止）';
+        finished = true;
+      } else if (!finished) {
+        flushBubble();
+        removeTyping();
+        if (!sawToken) showError('刚才没接上，可能是网络或服务暂时不太稳。');
+      }
+    } finally {
+      removeTyping();
+      flushBubble();
+      state.controller = null;
+      setSending(false);
+      els.input.focus();
+    }
+  }
+
+  // ===== 历史与开场白 =====
+  function renderMessages(messages) {
+    els.messages.innerHTML = '';
+    for (const m of messages) {
+      if (m.role === 'user' || m.role === 'assistant') {
+        addRow(m.role === 'user' ? 'user' : 'bot', m.content || '');
+      }
+    }
+  }
+
+  async function loadHistory() {
+    try {
+      const res = await api('/api/history/' + encodeURIComponent(userId) + '?limit=40');
+      const data = await res.json();
+      const messages = Array.isArray(data.messages) ? data.messages : [];
+      if (messages.length > 0) {
+        renderMessages(messages);
+        return;
+      }
+      renderMessages([]);
+      const greetRes = await api('/api/greeting/' + encodeURIComponent(userId));
+      const greet = await greetRes.json();
+      if (greet && greet.greeting) addRow('bot', greet.greeting);
+    } catch (error) {
+      if (error && error.message !== 'unauthorized') {
+        addSystemLine('历史加载失败，可以直接开始聊天');
+      }
+    }
+  }
+
+  // ===== 事件绑定 =====
+  els.input.addEventListener('input', () => {
+    els.input.style.height = 'auto';
+    els.input.style.height = Math.min(els.input.scrollHeight, 120) + 'px';
+  });
+
+  els.input.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter' || event.isComposing) return;
+    if (event.shiftKey) return;
+    event.preventDefault();
+    if (state.isSending) return;
+    const text = els.input.value;
+    els.input.value = '';
+    els.input.style.height = 'auto';
+    sendMessage(text);
+  });
+
+  els.send.addEventListener('click', () => {
+    if (state.isSending) {
+      if (state.controller) state.controller.abort();
+      return;
+    }
+    const text = els.input.value;
+    if (!text.trim()) return;
+    els.input.value = '';
+    els.input.style.height = 'auto';
+    sendMessage(text);
+  });
+
+  els.retry.addEventListener('click', () => {
+    if (state.isSending || !state.lastUserMessage) return;
+    hideError();
+    sendMessage(state.lastUserMessage, { appendUser: false });
+  });
+
+  els.clear.addEventListener('click', async () => {
+    if (state.isSending) return;
+    if (!confirm('清空 ' + userId + ' 的对话历史？长期记忆和关系进展会保留。')) return;
+    try {
+      await api('/api/history/clear/' + encodeURIComponent(userId), { method: 'POST' });
+      renderMessages([]);
+      const greetRes = await api('/api/greeting/' + encodeURIComponent(userId));
+      const greet = await greetRes.json();
+      if (greet && greet.greeting) addRow('bot', greet.greeting);
+      addSystemLine('对话历史已清空');
+    } catch (error) {
+      showError('清空失败，请稍后再试');
+    }
+  });
+
+  els.userLabel.addEventListener('click', async () => {
+    if (state.isSending) return;
+    const next = prompt('当前测试身份 user_id（换一个名字可隔离聊天记录与记忆）', userId);
+    if (!next || !next.trim() || next.trim() === userId) return;
+    userId = next.trim();
+    storage.set('xx_mobile_user', userId);
+    els.userLabel.textContent = userId;
+    await loadHistory();
+  });
+
+  async function openMemories() {
+    els.memoryMask.classList.remove('hidden');
+    els.memoryList.innerHTML = '<div class="empty">加载中…</div>';
+    try {
+      const res = await api('/api/memories/' + encodeURIComponent(userId));
+      const data = await res.json();
+      const memories = Array.isArray(data.memories) ? data.memories : [];
+      if (!memories.length) {
+        els.memoryList.innerHTML = '<div class="empty">还没有记忆，聊聊天让小星记住你吧</div>';
+        return;
+      }
+      els.memoryList.innerHTML = '';
+      for (const item of memories) {
+        const div = document.createElement('div');
+        div.className = 'mem-item';
+        const text = document.createElement('div');
+        text.textContent = item.memory || '';
+        const meta = document.createElement('div');
+        meta.className = 'mem-meta';
+        const originMap = { user_message: '对话原话', user_reply: '追问补记', system_auto: '系统维护', legacy: '旧记录', llm_extract: '小模型补记' };
+        meta.textContent = (originMap[item.origin] || item.origin || '记忆') + (item.recorded_at ? ' · ' + String(item.recorded_at).slice(0, 10) : '');
+        div.appendChild(text);
+        div.appendChild(meta);
+        els.memoryList.appendChild(div);
+      }
+    } catch (error) {
+      els.memoryList.innerHTML = '<div class="empty">记忆加载失败</div>';
+    }
+  }
+
+  els.memory.addEventListener('click', openMemories);
+  els.closeMemory.addEventListener('click', () => els.memoryMask.classList.add('hidden'));
+  els.memoryMask.addEventListener('click', (event) => {
+    if (event.target === els.memoryMask) els.memoryMask.classList.add('hidden');
+  });
+
+  els.userLabel.textContent = userId;
+  loadHistory();
+})();
+</script>
+</body>
+</html>

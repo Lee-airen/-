@@ -4,14 +4,16 @@ FastAPI 后端服务 - 对话、记忆、情绪与界面设置 API
 
 import os
 import json
+import socket
 import anyio
 from typing import Literal, Optional
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel
 from dotenv import load_dotenv
 
 from chat_engine import ChatEngine, ChatModelError
+from mobile_access import mobile_access_allowed
 
 # 加载 .env 中的 API Key
 load_dotenv()
@@ -20,13 +22,40 @@ app = FastAPI(title="AI Chatbot Backend", version="2.0.0")
 
 # Electron 通过主进程 IPC 访问后端，渲染页面不直接跨域调用；
 # 因此不开放通配 CORS，避免任意网页访问本机 API。
+# 手机网页版与后端同源（都由本进程提供），同样不需要 CORS。
+
+_MOBILE_PAGE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mobile.html")
+_MOBILE_UNAUTHORIZED_HTML = (
+    "<!doctype html><html lang='zh-CN'><meta charset='utf-8'>"
+    "<meta name='viewport' content='width=device-width, initial-scale=1'>"
+    "<body style='background:#0F131D;color:#F4F6FB;font-family:sans-serif;padding:32px 20px;'>"
+    "<h2>需要访问口令</h2>"
+    "<p style='color:#94A3B8;line-height:1.7'>这个页面只对设置了口令的手机开放。"
+    "请在地址后面加上 <code>?token=口令</code> 再打开"
+    "（口令是启动后端时设置的 XIAOXING_MOBILE_TOKEN）。</p></body></html>"
+)
+
+
+@app.middleware("http")
+async def mobile_access_guard(request: Request, call_next):
+    """手机/局域网访问控制：配置了口令后，非本机请求必须带口令；本机回环不受影响。"""
+    client_host = request.client.host if request.client else ""
+    supplied = request.headers.get("x-mobile-token") or request.query_params.get("token") or ""
+    if not mobile_access_allowed(request.url.path, client_host, supplied):
+        if request.url.path.startswith("/api/"):
+            return JSONResponse({"detail": "需要访问口令"}, status_code=401)
+        return HTMLResponse(_MOBILE_UNAUTHORIZED_HTML, status_code=401)
+    return await call_next(request)
+
 
 # 初始化对话引擎（含 Mem0 记忆系统）
+# XIAOXING_DATA_DIR 可选：给手机测试单独指定数据目录，避免与桌面端真实数据混在一起。
 API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
 if not API_KEY:
     print("[WARN] 未设置 DEEPSEEK_API_KEY，请在 .env 文件中配置")
 
-engine = ChatEngine(api_key=API_KEY)
+_DATA_DIR = os.getenv("XIAOXING_DATA_DIR", "").strip() or None
+engine = ChatEngine(api_key=API_KEY, data_dir=_DATA_DIR)
 
 
 # ===== 工具 =====
@@ -69,6 +98,24 @@ class SettingsUpdate(BaseModel):
     show_message_avatars: Optional[bool] = None
     send_key: Optional[Literal["enter", "ctrl_enter"]] = None
     show_avatar_stage: Optional[bool] = None
+
+
+# ===== 手机网页版入口 =====
+
+@app.get("/")
+def root_redirect():
+    """根路径直接跳到手机聊天页，方便手机只输入 IP:端口。"""
+    return RedirectResponse(url="/m")
+
+
+@app.get("/m")
+def mobile_page():
+    """手机浏览器聊天页（自包含 HTML，流式回复、历史回填、记忆面板）。"""
+    try:
+        with open(_MOBILE_PAGE_PATH, "r", encoding="utf-8") as f:
+            return HTMLResponse(f.read())
+    except OSError:
+        raise HTTPException(status_code=500, detail="移动端页面缺失")
 
 
 # ===== 对话 API =====
@@ -240,9 +287,39 @@ def update_settings(user_id: str, request: SettingsUpdate):
 
 
 # ===== 启动 =====
+
+def _detect_lan_ip() -> str:
+    """尽量探测本机在局域网里的 IPv4 地址（UDP connect 不会真的发包）。"""
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.connect(("8.8.8.8", 80))
+            return sock.getsockname()[0]
+        finally:
+            sock.close()
+    except OSError:
+        return ""
+
+
 if __name__ == "__main__":
     import uvicorn
+    host = os.getenv("XIAOXING_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    port = int(os.getenv("XIAOXING_PORT", "8000") or 8000)
+    mobile_token = os.getenv("XIAOXING_MOBILE_TOKEN", "").strip()
     print("AI 聊天机器人后端启动中...", flush=True)
-    print("API 地址: http://localhost:8000", flush=True)
-    print("API 文档: http://localhost:8000/docs", flush=True)
-    uvicorn.run(app, host="127.0.0.1", port=8000)
+    print(f"API 地址: http://localhost:{port}", flush=True)
+    print(f"API 文档: http://localhost:{port}/docs", flush=True)
+    if host in ("0.0.0.0", "::"):
+        lan_ip = _detect_lan_ip()
+        token_hint = f"?token={mobile_token}" if mobile_token else ""
+        if lan_ip:
+            print(f"手机访问（同一 Wi-Fi）: http://{lan_ip}:{port}/m{token_hint}", flush=True)
+        else:
+            print(f"手机访问（同一 Wi-Fi）: http://<电脑局域网IP>:{port}/m{token_hint}", flush=True)
+        if not mobile_token:
+            print(
+                "[WARN] 已开放局域网访问但未设置 XIAOXING_MOBILE_TOKEN：同一 Wi-Fi 下任何人都能访问，"
+                "建议设置口令后再给手机用。",
+                flush=True,
+            )
+    uvicorn.run(app, host=host, port=port)
