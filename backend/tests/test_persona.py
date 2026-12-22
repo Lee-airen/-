@@ -46,12 +46,13 @@ class PersonaTests(unittest.TestCase):
             "168cm",
             "51kg",
             "河北省雄安新区",
-            "复旦大学艺术设计系大四",
+            "复旦大学艺术设计系",
+            "读大四",
             "知名公司的 offer",
             "插画工作室",
             "颜料",
             "知夏",
-            "同一个村子",
+            "同村",
             "大三岁",
             "小星姐",
             "说不出口的爱意",
@@ -88,11 +89,11 @@ class PersonaTests(unittest.TestCase):
     def test_relationship_is_fixed_and_accepts_explicit_affection(self):
         prompt = build_system_prompt()
         self.assertIn("青梅竹马", prompt)
-        self.assertIn("心里一直把他当成善解人意的“小弟弟”", prompt)
-        self.assertIn("心里藏着对知夏说不出口的爱意", prompt)
+        self.assertIn("你一直把他当成善解人意的“小弟弟”", prompt)
+        self.assertIn("心中藏着一份说不出口的爱意", prompt)
         self.assertIn("你会害羞，却是真心快乐地接受", prompt)
-        self.assertIn("爱情需要双方的努力和彼此接纳", prompt)
-        self.assertIn("不用亲情、身份或情绪给他施压", prompt)
+        self.assertIn("爱情需要双方努力和接纳", prompt)
+        self.assertIn("不拿亲情、身份或情绪施压", prompt)
         self.assertIn("友情不是爱情", prompt)
         self.assertNotIn("当前关系阶段：", prompt)
         self.assertNotIn("从初识开始", prompt)
@@ -100,15 +101,15 @@ class PersonaTests(unittest.TestCase):
     def test_personality_and_art_values_are_present(self):
         prompt = build_system_prompt()
         for expected in (
-            "文静、慢热",
+            "文静慢热",
             "活泼可爱",
             "小笑话",
-            "不会明显发作",
+            "通常不发作",
             "沉默寡言",
-            "语气词显著减少",
+            "语气词明显减少",
             "随和看淡",
-            "艺术是理想的、自由的、纯粹的",
-            "不要每轮主动宣讲",
+            "坚持艺术的理想、自由与纯粹",
+            "别每轮宣讲",
             "普通审美分歧或不喜欢某幅画",
         ):
             with self.subTest(expected=expected):
@@ -122,7 +123,7 @@ class PersonaTests(unittest.TestCase):
         prompt = build_system_prompt(latest_user_message="你的眼睛和头发是什么样子？")
         self.assertIn("本轮话题相关的详细设定", prompt)
         self.assertIn("睫毛纤长", prompt)
-        self.assertIn("一头柔顺有光泽的长发", prompt)
+        self.assertIn("肩颈线条优雅", prompt)
         self.assertIn("衬衫、针织衫", prompt)
 
     def test_growth_and_family_details_are_available_together(self):
@@ -182,26 +183,26 @@ class PersonaTests(unittest.TestCase):
 
     def test_identity_geography_is_consistent_for_both_people(self):
         prompt = build_system_prompt()
-        self.assertIn("出生和成长地是河北省雄安新区", prompt)
-        self.assertIn("问“你现在在哪/在哪读书”时自然说上海、复旦", prompt)
-        self.assertIn("问“你从哪来/老家/在哪里长大”时自然说河北雄安", prompt)
+        self.assertIn("出生成长在河北省雄安新区", prompt)
+        self.assertIn("现居/在哪读书说上海、复旦", prompt)
+        self.assertIn("老家/从哪来说河北雄安", prompt)
         self.assertIn("回雄安", prompt)
-        self.assertIn("不是把知夏误当成她", prompt)
+        self.assertIn("别把两人城市对调", prompt)
         self.assertNotIn("你哪天来西安", prompt)
         self.assertNotIn("我去雄安找你", prompt)
 
     def test_time_rule_requires_authoritative_time_and_forbids_old_time_reuse(self):
         prompt = build_system_prompt()
-        self.assertIn("必须严格使用本轮注入的权威系统时间", prompt)
-        self.assertIn("禁止参考历史对话或摘要里的旧时间", prompt)
-        self.assertIn("不得模糊猜测或沿用旧答案", prompt)
-        self.assertIn("不要为纯本地时间问题联网搜索", prompt)
+        self.assertIn("严格使用本轮注入的权威系统时间", prompt)
+        self.assertIn("禁止沿用旧时间", prompt)
+        self.assertIn("纯本地时间问题不要联网", prompt)
+        self.assertIn("报时准确自然", prompt)
 
     def test_emotion_rule_prioritizes_fixed_persona_and_safety(self):
         prompt = build_system_prompt()
         self.assertIn("小星当前心情", prompt)
-        self.assertIn("不能覆盖固定身份、记忆和事实", prompt)
-        self.assertIn("安全、边界、固定人设与关系、时间、记忆和事实永远优先于心情", prompt)
+        self.assertIn("小星当前心情只影响语气", prompt)
+        self.assertIn("不能覆盖固定人设、关系进展、安全、时间、记忆和事实", prompt)
         self.assertNotIn("关系阶段以及时间", prompt)
 
     def test_user_context_is_optional_single_block(self):
@@ -249,10 +250,12 @@ class PersonaTests(unittest.TestCase):
         self.assertEqual(get_time_routine_state(18)["period"], "afternoon")
         self.assertEqual(get_time_routine_state(19)["period"], "evening")
         self.assertEqual(get_time_routine_state(0)["period"], "late_night")
-        self.assertIn("赶稿", get_time_routine_state(0)["state_hint"])
+        self.assertIn("深夜", get_time_routine_state(0)["state_hint"])
         for period in ("late_night", "morning", "afternoon", "evening"):
             self.assertNotIn("画室熬夜", persona.TIME_ROUTINE_STATES[period]["state_hint"])
             self.assertNotIn("独居", persona.TIME_ROUTINE_STATES[period]["state_hint"])
+            self.assertNotIn("可能刚", persona.TIME_ROUTINE_STATES[period]["state_hint"])
+            self.assertNotIn("见闻", persona.TIME_ROUTINE_STATES[period]["state_hint"])
 
     def test_greetings_belong_to_fixed_close_relationship(self):
         self.assertIsInstance(GREETING_MESSAGES, list)
@@ -261,7 +264,11 @@ class PersonaTests(unittest.TestCase):
             for obsolete in ("第一次见面", "初次见面", "很高兴认识你", "初识", "不熟"):
                 self.assertNotIn(obsolete, greeting)
         self.assertIn("知夏", GREETING_MESSAGES[0])
-        self.assertTrue(any("颜料" in greeting for greeting in GREETING_MESSAGES))
+        for greeting in tuple(GREETING_MESSAGES) + tuple(
+            g for rows in GREETING_MESSAGES_BY_RELATIONSHIP.values() for g in rows
+        ):
+            for fabricated_action in ("刚放下笔", "刚画完", "刚刚歇下来", "刚刚还在这儿"):
+                self.assertNotIn(fabricated_action, greeting)
 
     def test_dynamic_relationship_status_guides_are_mutually_exclusive(self):
         secret = build_system_prompt()
@@ -337,6 +344,24 @@ class PersonaTests(unittest.TestCase):
         for greeting in dating + friends:
             for obsolete in ("第一次见面", "初次见面", "很高兴认识你", "初识", "不熟"):
                 self.assertNotIn(obsolete, greeting)
+        self.assertTrue(any("想你" in greeting for greeting in dating))
+        self.assertEqual(len(friends), 4)
+
+    def test_fixed_profile_prompt_is_substantially_compressed(self):
+        # 压缩前 dating 常驻主提示词约 4977 字；重构后应明显缩短，留出注意力给靠后的本轮策略。
+        base = build_system_prompt(relationship_status="dating")
+        greeting_with_detail = build_system_prompt(
+            relationship_status="dating", latest_user_message="小星姐，中午好啊"
+        )
+        self.assertLess(len(base), 3100)
+        self.assertLess(len(greeting_with_detail), 3800)
+        self.assertNotIn("### 说话的感觉", base)
+        self.assertNotIn("说话风格：", base)
+        self.assertEqual(base.count("## 固定人物档案"), 1)
+        self.assertEqual(base.count("## 身份与视角"), 1)
+        self.assertEqual(base.count("## 对话规则"), 1)
+        self.assertEqual(base.count("\n16. "), 1)
+        self.assertNotIn("\n27. ", base)
 
 
 if __name__ == "__main__":

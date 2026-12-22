@@ -1,0 +1,303 @@
+import sys
+import unittest
+from pathlib import Path
+
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+from response_policy import (  # noqa: E402
+    ADDRESS_DUE_WINDOW,
+    DATING_GREETING_FALLBACKS,
+    INTIMACY_DUE_WINDOW,
+    LOW_ENERGY_FALLBACKS,
+    build_turn_response_policy,
+    build_retry_instruction,
+    find_response_violations,
+    repair_unresolved_style,
+    is_farewell_message,
+    is_greeting_message,
+    is_low_energy_message,
+)
+
+
+def assistant(text):
+    return {"role": "assistant", "content": text}
+
+
+class MessageModeTests(unittest.TestCase):
+    def test_greeting_detection_covers_daily_variants_not_questions(self):
+        for text in (
+            "小星姐，中午好啊",
+            "小星姐，晚上好",
+            "小星，下午好呀",
+            "知夏，早上好哦",
+            "小星姐，早安",
+            "中午好呀～",
+            "晚上好！",
+        ):
+            with self.subTest(text=text):
+                self.assertTrue(is_greeting_message(text))
+        for text in (
+            "小星姐，中午好累啊",
+            "晚上好，你觉得艺术应该怎样？",
+            "我喜欢你",
+            "嗯嗯",
+        ):
+            with self.subTest(text=text):
+                self.assertFalse(is_greeting_message(text))
+
+    def test_low_energy_detection(self):
+        for text in ("嗯", "嗯嗯", "哦哦", "哈哈", "哈哈哈", "还好吧", "还行吧", "好吧", "好的", "知道了", "随便", "都行", "我知道了", "嗯嗯。"):
+            with self.subTest(text=text):
+                self.assertTrue(is_low_energy_message(text))
+        for text in ("我喜欢你", "今天有点累", "哈哈，我很难过", "嗯，我想考研", "晚安", "中午好啊"):
+            with self.subTest(text=text):
+                self.assertFalse(is_low_energy_message(text))
+
+    def test_farewell_detection(self):
+        for text in ("晚安", "晚安啦知夏", "拜拜", "我去忙了", "先睡了", "我要去洗澡了", "下次聊"):
+            with self.subTest(text=text):
+                self.assertTrue(is_farewell_message(text))
+        self.assertFalse(is_farewell_message("晚安是什么意思"))
+        self.assertFalse(is_farewell_message("我喜欢你"))
+
+
+class TurnResponsePolicyTests(unittest.TestCase):
+    def test_low_energy_reply_forbids_question_and_forces_statement(self):
+        policy = build_turn_response_policy("嗯嗯", "dating", history=[assistant("活动结束了？")])
+        self.assertIn("只用1句（最多2句）陈述句接住", policy)
+        self.assertIn("不要复读问候、不要追加或反问任何问题", policy)
+        self.assertIn("恋人口吻", policy)
+        self.assertNotIn("知夏在向你问好", policy)
+
+    def test_greeting_is_not_parrot_plus_checkup_question(self):
+        policy = build_turn_response_policy("小星姐，中午好啊", "dating", history=[])
+        self.assertIn("知夏在向你问好", policy)
+        self.assertIn("别做礼貌的问候复读机", policy)
+        self.assertIn("必须实际写出“知夏”", policy)
+        self.assertIn("带一句真实的惦记、想他或贴近的关心", policy)
+        self.assertNotIn("只用1句（最多2句）", policy)
+
+    def test_farewell_does_not_start_new_topic_or_ask(self):
+        policy = build_turn_response_policy("晚安", "dating", history=[])
+        self.assertIn("不挽留、不追问、不新开话题", policy)
+
+    def test_ordinary_reply_has_anti_assistant_style(self):
+        policy = build_turn_response_policy("今天复习有点累", "dating", history=[])
+        self.assertIn("不要用“这很常见/别想太多/加油”等通用客服或人生导师模板", policy)
+        self.assertIn("不要习惯性地每轮用问句收尾", policy)
+        self.assertIn("只有确实好奇或需要确认时才问", policy)
+
+    def test_dating_intimacy_due_after_window_without_warmth(self):
+        cold_history = [assistant("那就先歇一会儿。") for _ in range(INTIMACY_DUE_WINDOW)]
+        policy = build_turn_response_policy("嗯嗯", "dating", history=cold_history)
+        self.assertIn("最近几轮你的话偏日常", policy)
+        self.assertIn("自然加入一点恋人的亲昵", policy)
+        self.assertIn("只一句就够", policy)
+        self.assertIn("不要生硬插入", policy)
+
+        warm_history = [assistant("知夏，别太累了。"), assistant("我喜欢你，知夏。")]
+        policy = build_turn_response_policy("今天还好", "dating", history=warm_history)
+        self.assertNotIn("最近几轮你的话偏日常", policy)
+        self.assertNotIn("最近几条回复都没怎么称呼他", policy)
+
+    def test_dating_uses_name_periodically_without_overrepeating(self):
+        history = [assistant("我喜欢你。")] + [assistant("那就慢慢来。") for _ in range(3)]
+        policy = build_turn_response_policy("今天还好", "dating", history=history)
+        self.assertNotIn("最近几轮你的话偏日常", policy)
+        self.assertIn("最近一两条回复都没实际称呼他", policy)
+        self.assertIn("自然写出“知夏”", policy)
+
+        named = [assistant("知夏，那就慢慢来。")]
+        policy = build_turn_response_policy("今天还好", "dating", history=named)
+        self.assertNotIn("最近几条回复都没怎么称呼他", policy)
+
+    def test_relationship_status_changes_tone_guidance(self):
+        secret = build_turn_response_policy("今天还好", "secret_crush", history=[])
+        self.assertIn("心意还没挑明", secret)
+        self.assertIn("别自行以女朋友自居", secret)
+        self.assertNotIn("恋人口吻", secret)
+
+        friends = build_turn_response_policy("今天还好", "friends", history=[])
+        self.assertIn("目前以朋友相处", friends)
+        self.assertIn("不叫亲爱的/宝贝", friends)
+        self.assertNotIn("恋人口吻", friends)
+
+        dating = build_turn_response_policy("今天还好", "dating", history=[])
+        self.assertIn("恋人口吻", dating)
+        self.assertIn("不是普通陪聊或客服", dating)
+
+    def test_transition_turn_does_not_also_force_warmth_reminder(self):
+        policy = build_turn_response_policy(
+            "小星姐，我喜欢你。", "dating", history=[], transition_changed=True
+        )
+        self.assertIn("恋人口吻", policy)
+        self.assertNotIn("最近几轮你的话偏日常", policy)
+
+    def test_boundary_cooldown_suppresses_intimacy_but_keeps_fact_boundary(self):
+        policy = build_turn_response_policy(
+            "你住几号楼", "dating", history=[], boundary_cooldown=True
+        )
+        self.assertIn("本轮仍处于边界保护模式", policy)
+        self.assertNotIn("恋人口吻", policy)
+        self.assertNotIn("自然加入一点恋人的亲昵", policy)
+        self.assertIn("事实边界", policy)
+        self.assertIn("不自行添加没提供过的动作", policy)
+
+    def test_fact_boundary_present_for_every_normal_mode(self):
+        for text in ("小星姐，中午好啊", "嗯嗯", "晚安", "今天考试没考好，我很难过"):
+            with self.subTest(text=text):
+                policy = build_turn_response_policy(text, "dating", history=[])
+                self.assertIn("### 事实边界（每轮必须遵守）", policy)
+                self.assertIn("不替他推断累坏了、没考好或明天要早起", policy)
+                self.assertIn("不自行添加没提供过的动作、食物、去处、物件或课程细节", policy)
+                self.assertIn("共同回忆、约定、见面、买票、送礼等既成事实同样必须有出处", policy)
+                self.assertIn("宁可少说一个细节", policy)
+
+    def test_empty_message_has_no_policy(self):
+        self.assertIsNone(build_turn_response_policy("   ", "dating"))
+
+
+class ResponseViolationTests(unittest.TestCase):
+    def test_generic_greeting_is_flagged_but_warm_ones_pass(self):
+        for bad in ("晚上好呀。今天过得怎么样？", "晚上好，知夏。"):
+            with self.subTest(bad=bad):
+                violations = find_response_violations(
+                    bad, "小星姐，晚上好啊", "dating", history=[], transition_changed=True
+                )
+                self.assertIn("dating_greeting_cold", violations)
+        for good in (
+            "知夏，晚上好呀。看到你消息，我心里就软下来了。",
+            "晚上好呀。刚想起咱们约的那场电影，我还挺期待和你一起看的。",
+        ):
+            with self.subTest(good=good):
+                self.assertNotIn(
+                    "dating_greeting_cold",
+                    find_response_violations(
+                        good, "小星姐，晚上好啊", "dating", history=[], transition_changed=True
+                    ),
+                )
+
+    def test_low_energy_question_or_greeting_echo_is_flagged(self):
+        for bad in ("要不要喝点热的？", "那你呢？", "晚上好呀。早点休息。"):
+            with self.subTest(bad=bad):
+                violations = find_response_violations(
+                    bad, "嗯嗯", "dating", history=[], transition_changed=True
+                )
+                self.assertTrue(
+                    "low_energy_question" in violations or "low_energy_greeting_echo" in violations
+                )
+        for good in ("我在呢，先好好歇着。", "那就先慢慢缓着，不急。"):
+            with self.subTest(good=good):
+                violations = find_response_violations(
+                    good, "还好吧", "dating", history=[], transition_changed=True
+                )
+                self.assertNotIn("low_energy_question", violations)
+                self.assertNotIn("low_energy_greeting_echo", violations)
+
+    def test_address_and_intimacy_cadence_are_enforced_only_when_due(self):
+        history = [assistant("我喜欢你。")] + [assistant("那就慢慢来。") for _ in range(3)]
+        violations = find_response_violations(
+            "那就慢慢来吧。", "今天还好", "dating", history=history
+        )
+        self.assertIn("dating_address_missing", violations)
+        self.assertNotIn("dating_intimacy_missing", violations)
+        self.assertEqual(
+            find_response_violations("知夏，那就慢慢来吧。", "今天还好", "dating", history=history),
+            [],
+        )
+
+        colder = [assistant("那就慢慢来吧。") for _ in range(INTIMACY_DUE_WINDOW)]
+        v = find_response_violations("知夏，慢慢来就好。", "今天还好", "dating", history=colder)
+        self.assertIn("dating_intimacy_missing", v)
+        self.assertNotIn("dating_address_missing", v)
+        self.assertEqual(
+            find_response_violations("知夏，我陪着你，慢慢来。", "今天还好", "dating", history=colder),
+            [],
+        )
+        # 刚确认关系的首轮或边界冷却不强迫亲昵节奏。
+        self.assertEqual(
+            find_response_violations(
+                "我也喜欢你，知夏。", "我喜欢你。", "dating", history=[], transition_changed=True
+            ),
+            [],
+        )
+        self.assertEqual(
+            find_response_violations("我知道了。", "嗯嗯", "dating", history=[], boundary_cooldown=True),
+            [],
+        )
+
+    def test_fact_overreach_for_duration_schedule_and_self_action(self):
+        text = "你回来了。活动一整天挺耗神的，肯定很累。"
+        violations = find_response_violations(
+            text, "小星姐，我回来了。", "dating", history=[], transition_changed=True
+        )
+        self.assertIn("fact_overreach", violations)
+        # 用户明确说过的内容可复述，不当成编造。
+        grounded = find_response_violations(
+            "活动一整天挺耗神的。", "我今天活动忙了一整天。", "dating", history=[]
+        )
+        self.assertNotIn("fact_overreach", grounded)
+        # 提问/确认不是断言。
+        asked = find_response_violations(
+            "你活动忙了一整天吗？", "小星姐，我回来了。", "dating", history=[], transition_changed=True
+        )
+        self.assertNotIn("fact_overreach", asked)
+
+        self.assertIn(
+            "fact_overreach",
+            find_response_violations(
+                "我刚吃了白菜猪肉饺子，可好吃了。", "小星姐，晚上好呀", "dating",
+                history=[], transition_changed=True,
+            ),
+        )
+
+    def test_retry_instruction_lists_actionable_chinese_fixes(self):
+        text = build_retry_instruction(["low_energy_question", "fact_overreach"])
+        self.assertIn("最终回复自检未通过", text)
+        self.assertIn("只输出最终回复正文", text)
+        self.assertIn("不提问、不反问", text)
+        self.assertIn("删去自行添加的时长", text)
+
+    def test_unresolved_style_has_safe_deterministic_repair(self):
+        self.assertEqual(
+            repair_unresolved_style("要不要喝水？", ["low_energy_question"]),
+            "知夏，我在呢。先慢慢缓着，不急。",
+        )
+        cold = "晚上好呀。今天过得怎么样？"
+        repaired_greeting = repair_unresolved_style(cold, ["dating_greeting_cold"])
+        self.assertIn("知夏", repaired_greeting)
+        self.assertNotIn("今天过得怎么样", repaired_greeting)
+        self.assertIn("软", repaired_greeting)
+        repaired_name = repair_unresolved_style("回来啦，活动还顺利吗？", ["dating_address_missing"])
+        self.assertTrue(repaired_name.startswith("知夏，"))
+        self.assertIn("回来啦", repaired_name)
+        already = "知夏，回来啦。"
+        self.assertEqual(repair_unresolved_style(already, ["dating_address_missing"]), already)
+        self.assertEqual(
+            repair_unresolved_style("要不聊聊？", ["low_energy_question"], variant_seed=1),
+            LOW_ENERGY_FALLBACKS[1],
+        )
+        self.assertEqual(
+            repair_unresolved_style("晚上好呀。", ["dating_greeting_cold"], variant_seed=2),
+            DATING_GREETING_FALLBACKS[2],
+        )
+        self.assertGreater(len(LOW_ENERGY_FALLBACKS), 1)
+        self.assertGreater(len(DATING_GREETING_FALLBACKS), 1)
+        for line in LOW_ENERGY_FALLBACKS:
+            self.assertNotIn("？", line)
+            self.assertNotIn("?", line)
+        fact_floor = repair_unresolved_style(
+            "活动一整天挺耗神的吧。", ["fact_overreach"]
+        )
+        self.assertIn("知夏", fact_floor)
+        self.assertNotIn("一整天", fact_floor)
+        self.assertNotIn("？", fact_floor)
+        intimacy = repair_unresolved_style("回来啦。", ["dating_intimacy_missing"])
+        self.assertTrue(intimacy.startswith("回来啦。"))
+        self.assertIn("陪着你", intimacy)
+
+
+if __name__ == "__main__":
+    unittest.main()

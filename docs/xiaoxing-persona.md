@@ -2,7 +2,7 @@
 
 > 生效日期：2026-12-18  
 > 依据：用户当天重新修订的《补充》文档（桌面 Word 文件）  
-> 代码中的提示词资料：`backend/persona_profile.py`；表达与规则：`backend/persona.py`
+> 代码中的提示词资料：`backend/persona_profile.py`；固定表达与规则：`backend/persona.py`；逐轮场景策略与输出自检：`backend/response_policy.py`。2026-12-22 已压缩常驻档案并把低能量/问候/恋人亲昵节奏移到动态策略，详见 [回复风格与事实边界](response-style.md)。
 
 本档案是小星的**固定背景**，不是知夏的长期记忆。清空聊天、清空记忆或重启服务都不会改变它。
 

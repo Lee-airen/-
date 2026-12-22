@@ -194,7 +194,7 @@ function diffChatState(prevCount, botMsgs, hasTyping) {
 
 ## 八、测试
 
-**Python（当前 176 条，含 v3 人设/关系进展/情绪及 v3.1 记忆质量新增）**：测试分布在 `backend/tests/` 下全部 `test_*.py`，具体通过数以运行 `unittest discover` 为准。
+**Python（当前 207 条，含 v3 人设/关系进展/情绪、v3.1 记忆质量及回复策略/生成后自检新增）**：测试分布在 `backend/tests/` 下全部 `test_*.py`，具体通过数以运行 `unittest discover` 为准。
 
 ```bash
 cd backend

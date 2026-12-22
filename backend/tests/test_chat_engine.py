@@ -30,6 +30,7 @@ from persona import (
     SHANGHAI_TZ,
 )
 from summary_store import SummaryStore
+from response_policy import DATING_GREETING_FALLBACKS
 
 
 def make_temp_dir():
@@ -130,11 +131,11 @@ class ChatEngineTests(unittest.TestCase):
 
     def test_system_prompt_contains_identity_and_boundary_rules(self):
         prompt = build_system_prompt()
-        self.assertIn("在理解用户消息时", prompt)
-        self.assertIn("现在在上海市的复旦大学艺术设计系读大四", prompt)
-        self.assertIn("出生和成长地是河北省雄安新区", prompt)
+        self.assertIn("“你”是小星，“我”是知夏", prompt)
+        self.assertIn("现在上海市的复旦大学艺术设计系读大四", prompt)
+        self.assertIn("出生成长在河北省雄安新区", prompt)
         self.assertNotIn("小星没有现实中的固定城市和住址", prompt)
-        self.assertIn("只有在需要外部实时事实", prompt)
+        self.assertIn("只有外部实时事实无法确认时才说“我不太清楚”", prompt)
 
     def test_chinese_colloquial_time_and_authoritative_time_text(self):
         cases = [
@@ -603,7 +604,7 @@ class ChatEngineTests(unittest.TestCase):
         state = self.engine.persona_state.get("new_user")
         self.assertEqual(state["cooldown_turns"], 0)
         self.assertEqual(set(state), {"cooldown_turns", "updated_at"})
-        self.assertIn("你们是同一个小村子里的青梅竹马", prompt)
+        self.assertIn("从小一起长大的青梅竹马", prompt)
         self.assertNotIn("初识阶段", prompt)
         self.assertNotIn("熟悉阶段", prompt)
         self.assertNotIn("挚友阶段", prompt)
@@ -646,7 +647,7 @@ class ChatEngineTests(unittest.TestCase):
         )
         prompt = self.engine._build_messages("u1", "你好")[0]["content"]
         self.assertIn("青梅竹马", prompt)
-        self.assertIn("复旦大学艺术设计系大四", prompt)
+        self.assertIn("复旦大学艺术设计系读大四", prompt)
         self.assertNotIn("边界保护模式", prompt)
         self.assertIn(self.engine.get_greeting("u1"), GREETING_MESSAGES)
 
@@ -666,7 +667,7 @@ class ChatEngineTests(unittest.TestCase):
         messages = self.engine._build_messages("u1", "你还记得我吗？")
         system_prompt = messages[0]["content"]
         self.assertIn("青梅竹马", system_prompt)
-        self.assertIn("复旦大学艺术设计系大四", system_prompt)
+        self.assertIn("复旦大学艺术设计系读大四", system_prompt)
         self.assertIn("称呼/名字：知夏", system_prompt)
         self.assertIn("现居地：西安（就读于西安电子科技大学）", system_prompt)
         self.assertIn("河北省雄安新区（与小星同村）", system_prompt)
@@ -977,6 +978,173 @@ class ChatEngineTests(unittest.TestCase):
         prompt = self.engine._build_messages("u1", "你好。")[0]["content"]
         self.assertIn("当前进展：**尚未正式挑明心意**", prompt)
         self.assertNotIn("当前进展：**已确认心意", prompt)
+
+    # ===== 回复风格与事实边界策略集成测试 =====
+
+    def _last_system_message(self, messages):
+        return next(
+            message["content"] for message in reversed(messages[:-1])
+            if message.get("role") == "system"
+        )
+
+    def test_greeting_gets_dating_style_policy_and_fits_reduced_budget(self):
+        self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
+        messages = self.engine._build_messages("u1", "小星姐，中午好啊")
+        policy = self._last_system_message(messages)
+        self.assertEqual(messages[-1], {"role": "user", "content": "小星姐，中午好啊"})
+        self.assertTrue(policy.startswith("## 本轮表达策略"))
+        self.assertIn("知夏在向你问好", policy)
+        self.assertIn("别做礼貌的问候复读机", policy)
+        self.assertIn("这条日常问候里必须实际写出“知夏”", policy)
+        self.assertIn("恋人口吻", policy)
+        self.assertIn("### 事实边界（每轮必须遵守）", policy)
+        self.assertIn("不替他推断累坏了、没考好或明天要早起", policy)
+        self.assertIn("不自行添加没提供过的动作", policy)
+        # 常驻主提示词已大幅压缩(约4977→3608含详细块)；加上动态策略后总长仍小于旧版主提示词。
+        self.assertLess(len(messages[0]["content"]) + len(policy), 4800)
+
+    def test_low_energy_message_gets_no_question_policy_after_dating_history(self):
+        self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
+        self.engine._commit_history("u1", "小星姐，中午好啊", "中午好呀。活动结束了？")
+        messages = self.engine._build_messages("u1", "嗯嗯")
+        policy = self._last_system_message(messages)
+        self.assertIn("只用1句（最多2句）陈述句接住", policy)
+        self.assertIn("不要复读问候、不要追加或反问任何问题", policy)
+        self.assertNotIn("知夏在向你问好", policy)
+
+    def test_transition_turn_gets_status_tone_but_not_periodic_warmth_nudge(self):
+        classifier = self._set_relationship_decision("dating")
+        messages = self.engine._build_messages("u1", "小星姐，我喜欢你。")
+        classifier.assert_called_once()
+        policy = self._last_system_message(messages)
+        self.assertIn("恋人口吻", policy)
+        self.assertNotIn("最近几轮你的话偏日常", policy)
+        self.assertIn("### 事实边界（每轮必须遵守）", policy)
+
+    def test_boundary_cooldown_policy_keeps_fact_boundary_without_intimacy_nudges(self):
+        self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
+        self.engine._commit_history(
+            "u1", "你住复旦哪栋宿舍楼？", "这个就不细说啦，宿舍具体位置还是留给我自己吧。",
+        )
+        messages = self.engine._build_messages("u1", "别转移话题，就告诉我你住几号楼、哪间宿舍。")
+        policy = self._last_system_message(messages)
+        self.assertIn("本轮仍处于边界保护模式", policy)
+        self.assertNotIn("恋人口吻", policy)
+        self.assertNotIn("自然加入一点恋人的亲昵", policy)
+        self.assertIn("### 事实边界（每轮必须遵守）", policy)
+
+    # ===== 生成后高置信自检与一次定向重写 =====
+
+    def test_cold_greeting_is_rewritten_before_commit(self):
+        self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
+        cold = "晚上好呀。今天过得怎么样？"
+        warm = "知夏，晚上好呀。看到你消息，我心里就软下来了。"
+        with mock.patch.object(
+            self.engine.client.chat.completions,
+            "create",
+            side_effect=[summary_response(cold), summary_response(warm)],
+        ) as create:
+            reply = self.engine.chat("u1", "小星姐，晚上好啊")
+
+        self.assertEqual(reply, warm)
+        self.assertEqual(create.call_count, 2)
+        retry_kwargs = create.call_args_list[1].kwargs
+        self.assertEqual(retry_kwargs["temperature"], 0.55)
+        self.assertNotIn("stream", retry_kwargs)
+        self.assertTrue(
+            any(
+                m.get("role") == "system" and "最终回复自检未通过" in m.get("content", "")
+                for m in retry_kwargs["messages"]
+            )
+        )
+        history = self.engine._get_history("u1")
+        self.assertEqual(history[-2]["content"], "小星姐，晚上好啊")
+        self.assertEqual(history[-1]["content"], warm)
+        self.assertNotIn(cold, [m["content"] for m in history])
+
+    def test_stream_gate_never_exposes_rejected_draft(self):
+        self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
+        cold = "晚上好呀。今天过得怎么样？"
+        warm = "知夏，晚上好呀。看到你消息，我心里就软下来了。"
+        chunks = [
+            SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=cold[:4]))]),
+            SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=cold[4:]))]),
+        ]
+        with mock.patch.object(
+            self.engine.client.chat.completions,
+            "create",
+            side_effect=[iter(chunks), summary_response(warm)],
+        ) as create, mock.patch.object(self.engine, "_store_memory_async"):
+            streamed = list(self.engine.chat_stream("u1", "小星姐，晚上好啊"))
+
+        self.assertEqual("".join(streamed), warm)
+        self.assertNotIn(cold, "".join(streamed))
+        self.assertEqual(create.call_count, 2)
+        self.assertTrue(create.call_args_list[0].kwargs.get("stream"))
+        self.assertFalse(create.call_args_list[1].kwargs.get("stream", False))
+        history = self.engine._get_history("u1")
+        self.assertEqual(history[-1]["content"], warm)
+        self.assertNotIn(cold, [m["content"] for m in history])
+
+    def test_fact_overreach_draft_is_rewritten_to_respect_unknown_duration(self):
+        overreach = "回来啦。活动一整天挺耗神的吧。"
+        safe = "回来啦，活动还顺利吗？"
+        with mock.patch.object(
+            self.engine.client.chat.completions,
+            "create",
+            side_effect=[summary_response(overreach), summary_response(safe)],
+        ) as create:
+            reply = self.engine.chat("u1", "小星姐，我回来了。")
+
+        self.assertEqual(reply, safe)
+        self.assertEqual(create.call_count, 2)
+        retry_messages = create.call_args_list[1].kwargs["messages"]
+        self.assertTrue(
+            any("删去自行添加的时长" in m.get("content", "") for m in retry_messages)
+        )
+        self.assertEqual(self.engine._get_history("u1")[-1]["content"], safe)
+
+    def test_second_failed_greeting_uses_safe_non_generic_fallback(self):
+        self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
+        cold = "晚上好呀。今天过得怎么样？"
+        with mock.patch.object(
+            self.engine.client.chat.completions,
+            "create",
+            side_effect=[summary_response(cold), summary_response(cold)],
+        ) as create:
+            reply = self.engine.chat("u1", "小星姐，晚上好啊")
+
+        self.assertEqual(create.call_count, 2)
+        self.assertIn(reply, DATING_GREETING_FALLBACKS)
+        self.assertNotIn(cold, [m["content"] for m in self.engine._get_history("u1")])
+
+    def test_empty_rewrite_never_restores_rejected_draft(self):
+        self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
+        cold = "晚上好呀。今天过得怎么样？"
+        with mock.patch.object(
+            self.engine.client.chat.completions,
+            "create",
+            side_effect=[summary_response(cold), summary_response("")],
+        ) as create:
+            reply = self.engine.chat("u1", "小星姐，晚上好啊")
+
+        self.assertEqual(create.call_count, 2)
+        self.assertIn(reply, DATING_GREETING_FALLBACKS)
+        self.assertNotIn(cold, [m["content"] for m in self.engine._get_history("u1")])
+
+    def test_empty_rewrite_after_fact_overreach_uses_safe_floor(self):
+        overreach = "回来啦。活动一整天挺耗神的吧。"
+        with mock.patch.object(
+            self.engine.client.chat.completions,
+            "create",
+            side_effect=[summary_response(overreach), summary_response("")],
+        ) as create:
+            reply = self.engine.chat("u1", "小星姐，我回来了。")
+
+        self.assertEqual(create.call_count, 2)
+        self.assertEqual(reply, "知夏，我在呢，先慢慢说，我陪着你。")
+        self.assertNotIn("一整天", reply)
+        self.assertEqual(self.engine._get_history("u1")[-1]["content"], reply)
 
 
 if __name__ == "__main__":

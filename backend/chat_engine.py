@@ -26,6 +26,12 @@ from relationship_events import (
     relationship_event_candidate,
     transition_reason,
 )
+from response_policy import (
+    build_retry_instruction,
+    build_turn_response_policy,
+    find_response_violations,
+    repair_unresolved_style,
+)
 from boundary_guard import detect_boundary_event
 from history_store import HistoryStore
 from summary_store import SummaryStore
@@ -291,6 +297,7 @@ class ChatEngine:
         self.settings_store = SettingsStore(data_dir=data_dir)
         self.emotion_manager = EmotionManager(data_dir=data_dir)
         self.histories: dict[str, list] = {}
+        self._turn_meta: dict[str, dict] = {}
 
         # 初始化 Mem0 长期记忆
         self.memory_manager = None
@@ -728,9 +735,61 @@ class ChatEngine:
                 ),
             })
 
+        # 把逐轮表达策略放在最靠近当前用户消息的位置，优先级高于前文的背景描述。
+        response_policy = build_turn_response_policy(
+            user_message,
+            relationship_status=relationship_update["status"],
+            history=history,
+            transition_changed=relationship_update["changed"],
+            boundary_cooldown=boundary_cooldown,
+        )
+        if response_policy:
+            messages.append({"role": "system", "content": response_policy})
+
         # 加入当前用户消息
         messages.append({"role": "user", "content": user_message})
+        self._turn_meta[user_id] = {
+            "relationship_status": relationship_update["status"],
+            "transition_changed": relationship_update["changed"],
+            "boundary_cooldown": boundary_cooldown,
+            # 只把固定档案/今日锚点/用户档案作为自身可引用事实证据，不含策略里的反例词。
+            "grounding_text": system_prompt,
+        }
         return messages
+
+    def _reply_quality_violations(self, user_id: str, user_message: str, reply: str) -> list[str]:
+        """对草稿做高置信风格/事实自检；只读本轮临时元信息与已有历史。"""
+        meta = self._turn_meta.get(user_id) or {}
+        return find_response_violations(
+            reply,
+            user_message,
+            relationship_status=meta.get("relationship_status", self.relationship_state.get_status(user_id)),
+            history=self._get_history(user_id),
+            transition_changed=bool(meta.get("transition_changed", False)),
+            boundary_cooldown=bool(meta.get("boundary_cooldown", False)),
+            grounding_text=str(meta.get("grounding_text") or ""),
+        )
+
+    def _retry_reply_for_quality(self, messages: list, user_message: str, violations: list[str]):
+        """仅自检未通过时最多重写一次；温度略低以更稳地遵守硬约束。"""
+        print(f"  [QUALITY] 草稿未通过自检({', '.join(violations)})，定向重写一次", flush=True)
+        retry_messages = list(messages[:-1]) + [
+            {"role": "system", "content": build_retry_instruction(violations)},
+            messages[-1],
+        ]
+        kwargs = self._completion_kwargs(retry_messages, user_message, stream=False)
+        kwargs["temperature"] = min(float(kwargs.get("temperature", 0.8)), 0.55)
+        try:
+            response = self.client.chat.completions.create(**kwargs)
+            return (response.choices[0].message.content or "").strip()
+        except Exception as e:
+            print(f"[WARN] 回复自检后的重写失败，保留原草稿: {type(e).__name__}", flush=True)
+            return ""
+
+    @staticmethod
+    def _reply_chunks(text: str, size: int = 6):
+        for index in range(0, len(text), size):
+            yield text[index:index + size]
 
     # ===== 核心对话方法 =====
 
@@ -746,6 +805,16 @@ class ChatEngine:
             reply = (response.choices[0].message.content or "").strip()
             if not reply:
                 reply = _FALLBACK_REPLY
+            else:
+                violations = self._reply_quality_violations(user_id, user_message, reply)
+                if violations:
+                    retried = self._retry_reply_for_quality(messages, user_message, violations)
+                    candidate = retried or reply
+                    remaining = self._reply_quality_violations(user_id, user_message, candidate)
+                    reply = repair_unresolved_style(
+                        candidate, remaining,
+                        variant_seed=len(self._get_history(user_id)) + int(datetime.now().timestamp() // 60),
+                    )
 
             # 记录对话历史（短期，已落盘）
             self._commit_history(user_id, user_message, reply)
@@ -766,35 +835,43 @@ class ChatEngine:
             return reply
 
     def chat_stream(self, user_id: str, user_message: str):
-        """流式输出版本 - 逐 token 返回"""
+        """SSE 流式接口：先收集草稿，完成风格/事实自检后再分段输出最终回复。
+
+        这样低质量草稿不会先显示给用户再无法撤回；短回复的等待差异很小。
+        """
         messages = self._build_messages(user_id, user_message)
         full_reply = ""
 
         try:
-            response = self.client.chat.completions.create(
-                **self._completion_kwargs(messages, user_message, stream=True)
-            )
-
-            for chunk in response:
-                if chunk.choices and chunk.choices[0].delta.content:
-                    token = chunk.choices[0].delta.content
-                    full_reply += token
-                    yield token
+            try:
+                response = self.client.chat.completions.create(
+                    **self._completion_kwargs(messages, user_message, stream=True)
+                )
+                for chunk in response:
+                    if chunk.choices and chunk.choices[0].delta.content:
+                        full_reply += chunk.choices[0].delta.content
+            except Exception as e:
+                # 联网/搜索失败时不给前端展示技术细节，控制台仍保留排查信息。
+                print(f"[WARN] 流式对话失败: {e}", flush=True)
 
             if not full_reply:
                 full_reply = _FALLBACK_REPLY
-                yield full_reply
+            else:
+                violations = self._reply_quality_violations(user_id, user_message, full_reply)
+                if violations:
+                    retried = self._retry_reply_for_quality(messages, user_message, violations)
+                    candidate = retried or full_reply
+                    remaining = self._reply_quality_violations(user_id, user_message, candidate)
+                    full_reply = repair_unresolved_style(
+                        candidate, remaining,
+                        variant_seed=len(self._get_history(user_id)) + int(datetime.now().timestamp() // 60),
+                    )
 
-        except Exception as e:
-            # 联网/搜索失败时不给前端展示技术细节；控制台仍保留排查信息。
-            print(f"[WARN] 流式对话失败: {e}", flush=True)
-            if not full_reply:
-                full_reply = _FALLBACK_REPLY
-                yield full_reply
-
+            # SSE 接口与前端协议不变；先完成首稿自检/定向重写，再按小段发送最终版本。
+            for piece in self._reply_chunks(full_reply):
+                yield piece
         finally:
-            # 无论正常结束、报错，还是被客户端中断（点"停止"），
-            # 都已产生的那部分内容都要落盘，否则半句话就丢了
+            # 正常结束、报错或停止都落盘最终（或已有）回复，保证历史成对。
             self._commit_history(user_id, user_message, full_reply)
             self._store_memory_sync(user_id, user_message, full_reply)
             self._store_memory_async(user_id, user_message, full_reply)
