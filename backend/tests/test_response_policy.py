@@ -8,6 +8,7 @@ if str(BACKEND_DIR) not in sys.path:
 
 from response_policy import (  # noqa: E402
     DATING_GREETING_FALLBACKS,
+    FACT_SAFE_FALLBACKS,
     LOW_ENERGY_FALLBACKS,
     build_turn_response_policy,
     build_retry_instruction,
@@ -64,7 +65,7 @@ class MessageModeTests(unittest.TestCase):
 class TurnResponsePolicyTests(unittest.TestCase):
     def test_low_energy_reply_forbids_question_and_forces_statement(self):
         policy = build_turn_response_policy("嗯嗯", "dating", history=[assistant("活动结束了？")])
-        self.assertIn("只用1句（最多2句）陈述句接住", policy)
+        self.assertIn("用1句（最多2句）接住就行，短到只有几个字、半句也可以", policy)
         self.assertIn("不要复读问候、不要追加或反问任何问题", policy)
         self.assertIn("恋人口吻", policy)
         self.assertNotIn("知夏在向你问好", policy)
@@ -86,6 +87,9 @@ class TurnResponsePolicyTests(unittest.TestCase):
         self.assertIn("不要用“这很常见/别想太多/加油”等通用客服或人生导师模板", policy)
         self.assertIn("不要习惯性地每轮用问句收尾", policy)
         self.assertIn("只有确实好奇或需要确认时才问", policy)
+        # 允许短、犹豫、不确定：不必每轮都给完整答案或建议。
+        self.assertIn("拿不准就直说“不知道诶”或“让我想想”", policy)
+        self.assertIn("不用每轮都给完整答案或建议", policy)
 
     def test_turn_policy_gives_short_tone_examples_per_scene(self):
         # 用一两句“像这样”的示范替代纯禁令，模型更容易抓住口吻。
@@ -276,6 +280,51 @@ class ResponseViolationTests(unittest.TestCase):
         self.assertIn("知夏", fact_floor)
         self.assertNotIn("一整天", fact_floor)
         self.assertNotIn("？", fact_floor)
+
+    def test_fallbacks_skip_recently_used_lines(self):
+        # 最近说过的那一句不再复用，从下一个变体开始挑。
+        first = LOW_ENERGY_FALLBACKS[0]
+        picked = repair_unresolved_style(
+            "要不要喝水？", ["low_energy_question"],
+            variant_seed=0, recent_texts=[first],
+        )
+        self.assertNotEqual(picked, first)
+        self.assertIn(picked, LOW_ENERGY_FALLBACKS)
+
+        greeting_first = DATING_GREETING_FALLBACKS[0]
+        picked_greeting = repair_unresolved_style(
+            "晚上好呀。", ["dating_greeting_cold"],
+            variant_seed=0, recent_texts=[greeting_first],
+        )
+        self.assertNotEqual(picked_greeting, greeting_first)
+        self.assertIn(picked_greeting, DATING_GREETING_FALLBACKS)
+
+        # 所有变体都刚说过时，仍回退到种子对应的那一句，不会返回空串。
+        all_low = list(LOW_ENERGY_FALLBACKS)
+        self.assertEqual(
+            repair_unresolved_style(
+                "要不要喝水？", ["low_energy_question"],
+                variant_seed=0, recent_texts=all_low,
+            ),
+            LOW_ENERGY_FALLBACKS[0],
+        )
+        self.assertGreaterEqual(len(LOW_ENERGY_FALLBACKS), 6)
+        self.assertGreaterEqual(len(DATING_GREETING_FALLBACKS), 6)
+        self.assertGreaterEqual(len(FACT_SAFE_FALLBACKS), 2)
+        for line in FACT_SAFE_FALLBACKS:
+            self.assertNotIn("一整天", line)
+            self.assertNotIn("？", line)
+
+    def test_recall_hint_is_appended_as_optional_note(self):
+        without = build_turn_response_policy("今天复习有点累", "dating", history=[])
+        self.assertNotIn("可以自然想起的事", without)
+        hint = "- 你记得知夏之前提过：约定：寒假一起去看电影。如果和现在聊的接得上，可以自然提一句；接不上就放在心里，别为了提而提。"
+        policy = build_turn_response_policy(
+            "今天复习有点累", "dating", history=[], recall_hint=hint
+        )
+        self.assertIn("### 可以自然想起的事（可选，不必硬提；提了就当作真实旧事）", policy)
+        self.assertIn("寒假一起去看电影", policy)
+        self.assertIn("接不上就放在心里", policy)
 
 
 if __name__ == "__main__":

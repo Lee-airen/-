@@ -18,6 +18,7 @@ if str(BACKEND_DIR) not in sys.path:
 from chat_engine import (
     ChatEngine,
     ChatModelError,
+    _FALLBACK_REPLY,
     _authoritative_time_text,
     _chinese_colloquial_time,
     _extract_city_reply,
@@ -34,7 +35,7 @@ from persona import (
     SHANGHAI_TZ,
 )
 from summary_store import SummaryStore
-from response_policy import DATING_GREETING_FALLBACKS
+from response_policy import DATING_GREETING_FALLBACKS, FACT_SAFE_FALLBACKS
 
 
 def make_temp_dir():
@@ -145,7 +146,7 @@ class ChatEngineTests(unittest.TestCase):
         self.assertIn("现在上海市的复旦大学艺术设计系读大四", prompt)
         self.assertIn("出生成长在河北省雄安新区", prompt)
         self.assertNotIn("小星没有现实中的固定城市和住址", prompt)
-        self.assertIn("只有外部实时事实无法确认时才说“我不太清楚”", prompt)
+        self.assertIn("外部实时事实无法确认时说“我不太清楚”", prompt)
 
     def test_chinese_colloquial_time_and_authoritative_time_text(self):
         cases = [
@@ -477,7 +478,8 @@ class ChatEngineTests(unittest.TestCase):
             side_effect=RuntimeError("network down"),
         ):
             reply = self.engine.chat("u1", "最近有什么新闻")
-        self.assertEqual(reply, "我不太清楚")
+        self.assertEqual(reply, _FALLBACK_REPLY)
+        self.assertNotIn("network down", reply)
 
     def test_stream_uses_flash_tools_and_does_not_forward_tool_events(self):
         empty_delta = SimpleNamespace(content=None)
@@ -1026,15 +1028,16 @@ class ChatEngineTests(unittest.TestCase):
         self.assertIn("### 事实边界（每轮必须遵守）", policy)
         self.assertIn("不替他推断累坏了、没考好或明天要早起", policy)
         self.assertIn("不自行添加没提供过的动作", policy)
-        # 常驻主提示词已大幅压缩(约4977→3608含详细块)；加上动态策略后总长仍小于旧版主提示词。
-        self.assertLess(len(messages[0]["content"]) + len(policy), 4800)
+        # 常驻主提示词已大幅压缩；2026-12-22 增加 few-shot 语气样本后略有回升，
+        # 加上动态策略与详细块的总长仍明显低于旧版“单独主提示词 + 旧规则”的体量。
+        self.assertLess(len(messages[0]["content"]) + len(policy), 5100)
 
     def test_low_energy_message_gets_no_question_policy_after_dating_history(self):
         self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
         self.engine._commit_history("u1", "小星姐，中午好啊", "中午好呀。活动结束了？")
         messages = self.engine._build_messages("u1", "嗯嗯")
         policy = self._last_system_message(messages)
-        self.assertIn("只用1句（最多2句）陈述句接住", policy)
+        self.assertIn("用1句（最多2句）接住就行，短到只有几个字、半句也可以", policy)
         self.assertIn("不要复读问候、不要追加或反问任何问题", policy)
         self.assertNotIn("知夏在向你问好", policy)
 
@@ -1168,7 +1171,7 @@ class ChatEngineTests(unittest.TestCase):
             reply = self.engine.chat("u1", "小星姐，我回来了。")
 
         self.assertEqual(create.call_count, 2)
-        self.assertEqual(reply, "知夏，我在呢，先慢慢说，我陪着你。")
+        self.assertIn(reply, FACT_SAFE_FALLBACKS)
         self.assertNotIn("一整天", reply)
         self.assertEqual(self.engine._get_history("u1")[-1]["content"], reply)
 
@@ -1362,6 +1365,34 @@ class ChatEngineTests(unittest.TestCase):
             self.engine._store_memory_async("u1", "你好", "你好呀")
         thread_cls.assert_not_called()
         self.assertEqual(called, [])
+
+    # ===== 记忆主动想起 =====
+
+    def test_proactive_recall_hint_appears_on_cadence_turn(self):
+        self.engine.memory_manager.store_llm_facts(
+            "u1", [{"slot": "agreement", "value": "寒假一起去看电影"}]
+        )
+        self._seed_history(5)   # 加上本轮共 6 条用户消息，正好到提醒节奏
+        messages = self.engine._build_messages("u1", "今天复习有点累")
+        policy = self._last_system_message(messages)
+        self.assertIn("### 可以自然想起的事", policy)
+        self.assertIn("寒假一起去看电影", policy)
+        self.assertIn("接不上就放在心里", policy)
+        # 提示里给过的旧事算作有出处，避免回复自然提及时被误判编造。
+        self.assertIn("寒假一起去看电影", self.engine._turn_meta["u1"]["grounding_text"])
+
+    def test_proactive_recall_skips_off_cadence_and_recently_mentioned(self):
+        self.engine.memory_manager.store_llm_facts(
+            "u1", [{"slot": "agreement", "value": "寒假一起去看电影"}]
+        )
+        self._seed_history(4)   # 第 5 条用户消息，未到节奏
+        policy = self._last_system_message(self.engine._build_messages("u1", "今天复习有点累"))
+        self.assertNotIn("可以自然想起的事", policy)
+
+        # 最近刚提过这件事：即使到了节奏也不再提醒
+        self.engine._commit_history("u1", "寒假一起去看电影吧", "好呀，说好了。")
+        policy = self._last_system_message(self.engine._build_messages("u1", "今天复习有点累"))
+        self.assertNotIn("可以自然想起的事", policy)
 
 
 if __name__ == "__main__":

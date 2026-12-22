@@ -70,6 +70,7 @@ def build_turn_response_policy(
     history=None,
     transition_changed: bool = False,
     boundary_cooldown: bool = False,
+    recall_hint: Optional[str] = None,
 ) -> Optional[str]:
     """生成本轮附加在系统消息末尾的表达策略；冷却中只保留事实边界。"""
     if not (user_message or "").strip():
@@ -86,8 +87,8 @@ def build_turn_response_policy(
     elif low_energy:
         lines.append(
             "- 知夏只是短短应了一声（嗯嗯/还好吧/哈哈），是在收尾或等你自然接话。"
-            "只用1句（最多2句）陈述句接住：**不要复读问候、不要追加或反问任何问题**，也不要替他安排作息或明天。"
-            "顺着刚才的话题轻轻收尾、接纳他的状态。像这样：“嗯，我在呢。先歇着吧。”或“那就先这样待着，我陪你把这点安静耗完。”"
+            "用1句（最多2句）接住就行，短到只有几个字、半句也可以：**不要复读问候、不要追加或反问任何问题**，也不要替他安排作息或明天。"
+            "顺着刚才的话题轻轻收尾、接纳他的状态。像这样：“嗯，我在。”或“那就先这样待着，我陪你把这会儿耗完。”"
         )
     elif farewell:
         lines.append(
@@ -104,6 +105,7 @@ def build_turn_response_policy(
         lines.append(
             "- 先接住他这句话的具体内容，再给出贴合他此刻的表达；不要用“这很常见/别想太多/加油”等通用客服或人生导师模板。"
             "不要习惯性地每轮用问句收尾；只有确实好奇或需要确认时才问，最多一个自然的问题。"
+            "拿不准就直说“不知道诶”或“让我想想”，不用每轮都给完整答案或建议。"
             "像这样：他讲一件事，先顺着他的感受接一句，再带一点你自己的想法，不用每轮都总结或给建议。"
         )
 
@@ -137,6 +139,11 @@ def build_turn_response_policy(
         "- 共同回忆、约定、见面、买票、送礼等既成事实同样必须有出处；知夏只是提问或假设时，不能写成已经发生。"
         "不确定就留白或简短询问，宁可少说一个细节，也不用脑补制造亲密。"
     )
+    if recall_hint:
+        lines.append(
+            "### 可以自然想起的事（可选，不必硬提；提了就当作真实旧事）\n"
+            f"{recall_hint}"
+        )
     return "\n".join(lines)
 
 
@@ -259,6 +266,10 @@ LOW_ENERGY_FALLBACKS = (
     "知夏，我在。你先歇一会儿，不用急着说什么。",
     "知夏，那就先放轻松。我在这儿陪着你。",
     "知夏，我在呢。你不想多说也没关系，我陪你待一会儿。",
+    "嗯，我在。",
+    "在呢。你先歇会儿，不用急着接话。",
+    "那就先这样待着，我陪你把这会儿耗完。",
+    "嗯。先放轻松，我在这儿。",
 )
 
 DATING_GREETING_FALLBACKS = (
@@ -268,18 +279,45 @@ DATING_GREETING_FALLBACKS = (
     "知夏，看到你的消息，我真的很开心。",
     "知夏，你来啦。看到你，我那点安静全变成开心了。",
     "知夏，看到你来了，我心里软软的，也很想听你说说话。",
+    "知夏，你来了正好。看到你，我心里就踏实了。",
+    "知夏，我在呢。看到你，就想多陪你待一会儿。",
+)
+
+FACT_SAFE_FALLBACKS = (
+    "知夏，我在呢，先慢慢说，我陪着你。",
+    "嗯，我在。你慢慢讲，不着急。",
+    "知夏，先别急，我在听你说。",
 )
 
 
-def repair_unresolved_style(reply: str, remaining_violations: list[str], variant_seed: int = 0) -> str:
+def _pick_fallback(pool, variant_seed: int = 0, recent_texts=None) -> str:
+    """按种子轮换兜底句，并跳过最近已经说过的，避免同一句反复出现。"""
+    pool = tuple(pool)
+    if not pool:
+        return ""
+    start = int(variant_seed) % len(pool)
+    recent = {str(text).strip() for text in (recent_texts or []) if text}
+    for offset in range(len(pool)):
+        candidate = pool[(start + offset) % len(pool)]
+        if candidate not in recent:
+            return candidate
+    return pool[start]
+
+
+def repair_unresolved_style(
+    reply: str,
+    remaining_violations: list[str],
+    variant_seed: int = 0,
+    recent_texts=None,
+) -> str:
     """一次重写后仍不合格时的最后兜底：只做不编造、不改话题的最小修复。"""
     text = (reply or "").strip()
     if "low_energy_question" in remaining_violations or "low_energy_greeting_echo" in remaining_violations:
-        return LOW_ENERGY_FALLBACKS[int(variant_seed) % len(LOW_ENERGY_FALLBACKS)]
+        return _pick_fallback(LOW_ENERGY_FALLBACKS, variant_seed, recent_texts)
     if "dating_greeting_cold" in remaining_violations:
-        return DATING_GREETING_FALLBACKS[int(variant_seed) % len(DATING_GREETING_FALLBACKS)]
+        return _pick_fallback(DATING_GREETING_FALLBACKS, variant_seed, recent_texts)
     if "fact_overreach" in remaining_violations:
         # 无法安全修补具体脑补时，整句退回不提供任何新事实的陪伴陈述。
-        return "知夏，我在呢，先慢慢说，我陪着你。"
+        return _pick_fallback(FACT_SAFE_FALLBACKS, variant_seed, recent_texts)
     # 不再追加“知夏，”前缀或“我在这儿陪着你。”这类机械补救句：称呼和亲昵应由模型按语境自然表达。
     return text

@@ -38,6 +38,7 @@ from summary_store import SummaryStore
 from settings_store import SettingsStore
 from emotion_manager import EmotionManager
 from fact_extractor import extract_facts_with_llm, memory_extraction_candidate
+from proactive_recall import build_proactive_recall_hint
 import random
 
 
@@ -104,7 +105,7 @@ def _chunk_text(chunk) -> str:
 _WEEKDAYS_CN = "一二三四五六日"
 _CN_DIGITS = "零一二三四五六七八九"
 _WEB_SEARCH_TOOLS = [{"type": "deepseek_web_search"}]
-_FALLBACK_REPLY = "我不太清楚"
+_FALLBACK_REPLY = "嗯……我好像走神了一下，你刚才说什么？"
 _LOCAL_TIME_QUESTION_RE = re.compile(
     r"^(?:小星[，,\s]*)?"
     r"(?:(?:请问|那个|话说)[，,\s]*)?"
@@ -768,6 +769,17 @@ class ChatEngine:
                 user_id, user_message, now=now_sh
             )
         profile_card = self._build_user_profile_card(user_id, other_memories)
+        user_turns = sum(
+            1 for m in history if isinstance(m, dict) and m.get("role") == "user"
+        ) + 1
+        recall_hint = self._proactive_recall_hint(
+            user_id,
+            user_message,
+            history=history,
+            other_memories=other_memories,
+            turn_count=user_turns,
+            boundary_cooldown=boundary_cooldown,
+        )
         system_prompt = build_system_prompt(
             user_context=profile_card,
             current_hour=now_sh.hour,
@@ -841,6 +853,7 @@ class ChatEngine:
             history=history,
             transition_changed=relationship_update["changed"],
             boundary_cooldown=boundary_cooldown,
+            recall_hint=recall_hint,
         )
         if response_policy:
             messages.append({"role": "system", "content": response_policy})
@@ -851,10 +864,37 @@ class ChatEngine:
             "relationship_status": relationship_update["status"],
             "transition_changed": relationship_update["changed"],
             "boundary_cooldown": boundary_cooldown,
-            # 只把固定档案/今日锚点/用户档案作为自身可引用事实证据，不含策略里的反例词。
-            "grounding_text": system_prompt,
+            # 只把固定档案/今日锚点/用户档案作为自身可引用事实证据，不含策略里的反例词；
+            # 主动想起的旧事既然作为提示给了模型，也一并算作有出处的真实旧事。
+            "grounding_text": system_prompt + ("\n" + recall_hint if recall_hint else ""),
         }
         return messages
+
+    def _proactive_recall_hint(
+        self,
+        user_id: str,
+        user_message: str,
+        history=None,
+        other_memories=None,
+        turn_count: int = 1,
+        boundary_cooldown: bool = False,
+    ) -> Optional[str]:
+        """从长期记忆里挑一件值得自然提起的旧事；失败不影响本轮回复。"""
+        if not self.memory_manager or boundary_cooldown:
+            return None
+        try:
+            facts = self.memory_manager.get_all_memories(user_id)
+            return build_proactive_recall_hint(
+                facts,
+                user_message,
+                history=history,
+                other_memories=other_memories,
+                turn_count=turn_count,
+                boundary_cooldown=boundary_cooldown,
+            )
+        except Exception as e:
+            print(f"[WARN] 主动想起记忆读取失败: {type(e).__name__}", flush=True)
+            return None
 
     def _reply_quality_violations(self, user_id: str, user_message: str, reply: str) -> list[str]:
         """对草稿做高置信风格/事实自检；只读本轮临时元信息与已有历史。"""
@@ -913,6 +953,7 @@ class ChatEngine:
                     reply = repair_unresolved_style(
                         candidate, remaining,
                         variant_seed=len(self._get_history(user_id)) + int(datetime.now().timestamp() // 60),
+                        recent_texts=self._recent_assistant_texts(user_id),
                     )
 
             # 记录对话历史（短期，已落盘）
@@ -936,6 +977,15 @@ class ChatEngine:
     def _repair_seed(self, user_id: str) -> int:
         """兜底句的变体种子：随对话轮次和时间变化，避免每次都是同一句。"""
         return len(self._get_history(user_id)) + int(datetime.now().timestamp() // 60)
+
+    def _recent_assistant_texts(self, user_id: str, limit: int = 6) -> list:
+        """最近几条小星回复，用来避开兜底句复读。"""
+        rows = [
+            str(m.get("content") or "").strip()
+            for m in self._get_history(user_id)
+            if isinstance(m, dict) and m.get("role") == "assistant"
+        ]
+        return [row for row in rows if row][-limit:]
 
     def chat_stream(self, user_id: str, user_message: str, should_stop=None):
         """SSE 流式接口：边生成边做句级自检，合格句子立即放行。
@@ -981,7 +1031,9 @@ class ChatEngine:
             if not remaining:
                 return candidate
             return repair_unresolved_style(
-                candidate, remaining, variant_seed=self._repair_seed(user_id)
+                candidate, remaining,
+                variant_seed=self._repair_seed(user_id),
+                recent_texts=self._recent_assistant_texts(user_id),
             )
 
         def iter_candidate_sentences(candidate: str):
@@ -1059,7 +1111,7 @@ class ChatEngine:
                 print(f"[WARN] 流式对话失败: {type(e).__name__}: {e}", flush=True)
                 close_upstream()
                 if not emitted:
-                    # 一句都没说出口就失败：不把“我不太清楚”当成小星的话写进历史，
+                    # 一句都没说出口就失败：不把兜底句当成小星的话写进历史，
                     # 由接口层发出错误事件，前端给出“重试”入口。
                     failed_empty = True
                     raise ChatModelError(str(e)) from e
