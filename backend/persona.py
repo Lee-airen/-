@@ -33,6 +33,7 @@ from persona_profile import (
     select_persona_details,
 )
 from tone_samples import build_tone_samples_section
+from moment_state import select_moment_state
 
 # 保留原有导入名，供运行时天气/地点等代码使用。
 __all__ = [
@@ -227,6 +228,7 @@ def build_system_prompt(
     now_sh = datetime.now(SHANGHAI_TZ)
     time_state = get_time_routine_state(current_hour=current_hour, now=now_sh)
     anchor = daily_anchor_hint or select_daily_anchor(user_id, now_sh.date())
+    moment = select_moment_state(user_id, time_state["period"], now_sh.date())
     status = relationship_status if relationship_status in RELATIONSHIP_STATUS_GUIDES else "secret_crush"
     relationship_guide = RELATIONSHIP_STATUS_GUIDES[status]
     transition_guide = ""
@@ -268,7 +270,8 @@ def build_system_prompt(
 ## 当前时段与生活参考（内部背景，不要机械播报）
 - 上海当前时段：{time_state['label']}（{time_state['period']}）。{time_state['state_hint']}
 - 今天是：{now_sh.strftime('%Y-%m-%d')}。
-- 今日生活参考（今天唯一可直接当作已发生、可自然提及的自身生活素材）：{anchor}
+- 今日生活参考（今天可直接当作已发生的自身生活素材）：{anchor}
+- 此刻参考（这会儿你大概在做什么，可选，像顺口一提，不必每轮都说）：{moment}
 只在契合时取用其中一条，不要每轮强行播报，也不要在此基础上添油加醋出新的具体行为或细节；不要把上海或校园的事说成发生在知夏身上。不编造具体区县、街道、小区、宿舍门牌或课程。
 
 ## 对话规则

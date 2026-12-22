@@ -39,6 +39,7 @@ from settings_store import SettingsStore
 from emotion_manager import EmotionManager
 from fact_extractor import extract_facts_with_llm, memory_extraction_candidate
 from proactive_recall import build_proactive_recall_hint
+from session_handoff import build_session_handoff_hint
 import random
 
 
@@ -780,6 +781,12 @@ class ChatEngine:
             turn_count=user_turns,
             boundary_cooldown=boundary_cooldown,
         )
+        handoff_hint = build_session_handoff_hint(
+            history,
+            now.timestamp(),
+            user_message=user_message,
+            boundary_cooldown=boundary_cooldown,
+        )
         system_prompt = build_system_prompt(
             user_context=profile_card,
             current_hour=now_sh.hour,
@@ -854,19 +861,25 @@ class ChatEngine:
             transition_changed=relationship_update["changed"],
             boundary_cooldown=boundary_cooldown,
             recall_hint=recall_hint,
+            handoff_hint=handoff_hint,
         )
         if response_policy:
             messages.append({"role": "system", "content": response_policy})
 
         # 加入当前用户消息
         messages.append({"role": "user", "content": user_message})
+        grounding_parts = [system_prompt]
+        if recall_hint:
+            grounding_parts.append(recall_hint)
+        if handoff_hint:
+            grounding_parts.append(handoff_hint)
         self._turn_meta[user_id] = {
             "relationship_status": relationship_update["status"],
             "transition_changed": relationship_update["changed"],
             "boundary_cooldown": boundary_cooldown,
-            # 只把固定档案/今日锚点/用户档案作为自身可引用事实证据，不含策略里的反例词；
-            # 主动想起的旧事既然作为提示给了模型，也一并算作有出处的真实旧事。
-            "grounding_text": system_prompt + ("\n" + recall_hint if recall_hint else ""),
+            # 只把固定档案/今日锚点/此刻参考/用户档案作为自身可引用事实证据，不含策略里的反例词；
+            # 主动想起的旧事、上次聊到哪既然作为提示给了模型，也一并算作有出处的真实旧事。
+            "grounding_text": "\n".join(grounding_parts),
         }
         return messages
 

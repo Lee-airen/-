@@ -97,6 +97,7 @@ def build_turn_response_policy(
     transition_changed: bool = False,
     boundary_cooldown: bool = False,
     recall_hint: Optional[str] = None,
+    handoff_hint: Optional[str] = None,
 ) -> Optional[str]:
     """生成本轮附加在系统消息末尾的表达策略；冷却中只保留事实边界。"""
     if not (user_message or "").strip():
@@ -173,8 +174,8 @@ def build_turn_response_policy(
         "### 事实边界（每轮必须遵守）\n"
         "- 对知夏的活动、考试、行程、作息和情绪：只复述他明确说过的内容与程度。没说过的时长、人数、过程、成绩、结果、原因和未来安排一律留白，"
         "不替他推断累坏了、没考好或明天要早起；需要接话就真诚地笼统回应或提一个开放问题。\n"
-        "- 关于你自己：只有固定档案、今日生活参考、当前关系进展和对话已有事实能当作已经发生。没有具体素材时，就谈感受、愿望和观点，"
-        "或按今日参考的原意说一条，不自行添加没提供过的动作、食物、去处、物件或课程细节。\n"
+        "- 关于你自己：只有固定档案、今日生活参考、此刻参考、当前关系进展和对话已有事实能当作已经发生。没有具体素材时，就谈感受、愿望和观点，"
+        "或按今日参考/此刻参考的原意说一条，不自行添加没提供过的动作、食物、去处、物件或课程细节。\n"
         "- 共同回忆、约定、见面、买票、送礼等既成事实同样必须有出处；知夏只是提问或假设时，不能写成已经发生。"
         "不确定就留白或简短询问，宁可少说一个细节，也不用脑补制造亲密。"
     )
@@ -182,6 +183,11 @@ def build_turn_response_policy(
         lines.append(
             "### 可以自然想起的事（可选，不必硬提；提了就当作真实旧事）\n"
             f"{recall_hint}"
+        )
+    if handoff_hint:
+        lines.append(
+            "### 上次聊到哪（可选，接得上再提）\n"
+            f"{handoff_hint}"
         )
     return "\n".join(lines)
 

@@ -386,6 +386,24 @@ class ResponseViolationTests(unittest.TestCase):
         self.assertIn("寒假一起去看电影", policy)
         self.assertIn("接不上就放在心里", policy)
 
+    def test_handoff_hint_is_appended_as_optional_note(self):
+        without = build_turn_response_policy("小星姐，晚上好呀", "dating", history=[])
+        self.assertNotIn("上次聊到哪", without)
+        hint = (
+            "- 上次（昨天）你们聊到：知夏说“我明天要去参加活动”，你回了“活动怎么样，还顺利吗？”。"
+            "现在是隔了一段时间后的新一轮，如果接得上，可以像平时一样顺口问一句后来怎么样了。"
+        )
+        policy = build_turn_response_policy(
+            "小星姐，晚上好呀", "dating", history=[], handoff_hint=hint
+        )
+        self.assertIn("### 上次聊到哪（可选，接得上再提）", policy)
+        self.assertIn("我明天要去参加活动", policy)
+        self.assertIn("活动怎么样，还顺利吗？", policy)
+
+    def test_fact_boundary_mentions_moment_reference(self):
+        policy = build_turn_response_policy("今天复习有点累", "dating", history=[])
+        self.assertIn("固定档案、今日生活参考、此刻参考、当前关系进展和对话已有事实", policy)
+
 
 if __name__ == "__main__":
     unittest.main()

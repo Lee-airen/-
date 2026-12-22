@@ -409,9 +409,11 @@ class MemoryManagerTests(unittest.TestCase):
 
     def test_new_facts_have_recorded_time_origin_and_exact_evidence(self):
         manager = self.make_manager()
-        before = datetime.now().astimezone().timestamp()
+        # 用 time.time() 取边界：Windows 上 datetime.now() 与 time.time() 精度不同，
+        # 混用可能差十几毫秒导致偶发失败。
+        before = time.time()
         self.store_user(manager, "我打算考研")
-        after = datetime.now().astimezone().timestamp()
+        after = time.time()
 
         stored = manager._users["u1"][0]
         self.assertEqual(stored["origin"], "user_message")
