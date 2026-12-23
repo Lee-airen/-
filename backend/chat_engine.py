@@ -365,6 +365,8 @@ class ChatEngine:
         self.emotion_manager = EmotionManager(data_dir=data_dir)
         self.histories: dict[str, list] = {}
         self._turn_meta: dict[str, dict] = {}
+        # 每轮轻量诊断（供验收脚本观察是否触发重写/兜底，不参与对话逻辑）
+        self._turn_diag: dict[str, dict] = {}
         # 滚动摘要改为后台线程更新：记录每个用户正在跑的线程与历史代次，
         # 防止重复触发，也防止摘要生成期间清空历史后旧摘要被写回。
         self._summary_lock = threading.Lock()
@@ -1015,6 +1017,7 @@ class ChatEngine:
         failed_empty = False
         retry_used = False
         upstream = None
+        diag = {"retried": False, "fallback": False, "hard_violations": []}
 
         def stop_requested() -> bool:
             try:
@@ -1043,11 +1046,14 @@ class ChatEngine:
             remaining = hard_violations(candidate)
             if not remaining:
                 return candidate
-            return repair_unresolved_style(
+            repaired = repair_unresolved_style(
                 candidate, remaining,
                 variant_seed=self._repair_seed(user_id),
                 recent_texts=self._recent_assistant_texts(user_id),
             )
+            if repaired != candidate:
+                diag["fallback"] = True
+            return repaired
 
         def iter_candidate_sentences(candidate: str):
             sentences, tail = _split_sentences(candidate + "\n")
@@ -1083,6 +1089,8 @@ class ChatEngine:
                         if violations and not current and not retry_used:
                             retry_used = True
                             retry_violations = violations
+                            diag["retried"] = True
+                            diag["hard_violations"] = list(violations)
                             break
                         if violations:
                             # 已有内容在显示：丢弃这句违规内容，不展示给用户
@@ -1130,6 +1138,7 @@ class ChatEngine:
                     raise ChatModelError(str(e)) from e
         finally:
             close_upstream()
+            self._turn_diag[user_id] = diag
             if not failed_empty:
                 # 正常结束、部分输出或用户停止：把实际说出口的内容成对落盘。
                 final_text = "".join(emitted)

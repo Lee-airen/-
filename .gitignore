@@ -28,3 +28,6 @@ Thumbs.db
 
 # 本地调试残留（不参与版本管理）
 backend/write_probe.txt
+
+# 验收运行结果（本地私有，不入库）
+acceptance/
