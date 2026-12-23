@@ -882,6 +882,7 @@ class ChatEngine:
             # 只把固定档案/今日锚点/此刻参考/用户档案作为自身可引用事实证据，不含策略里的反例词；
             # 主动想起的旧事、上次聊到哪既然作为提示给了模型，也一并算作有出处的真实旧事。
             "grounding_text": "\n".join(grounding_parts),
+            "handoff_hint": handoff_hint or "",
         }
         return messages
 
@@ -922,13 +923,23 @@ class ChatEngine:
             transition_changed=bool(meta.get("transition_changed", False)),
             boundary_cooldown=bool(meta.get("boundary_cooldown", False)),
             grounding_text=str(meta.get("grounding_text") or ""),
+            handoff_hint=str(meta.get("handoff_hint") or ""),
         )
 
-    def _retry_reply_for_quality(self, messages: list, user_message: str, violations: list[str]):
+    def _retry_reply_for_quality(self, messages: list, user_message: str, violations: list[str], user_id: str = None):
         """仅自检未通过时最多重写一次；温度略低以更稳地遵守硬约束。"""
         print(f"  [QUALITY] 草稿未通过自检({', '.join(violations)})，定向重写一次", flush=True)
+        instruction = build_retry_instruction(violations)
+        if user_id and "dating_greeting_cold" in violations:
+            handoff_hint = (self._turn_meta.get(user_id) or {}).get("handoff_hint") or ""
+            if handoff_hint:
+                # 问候初稿偏冷被重写时，别把“上次聊到哪”这条线索弄丢
+                instruction += (
+                    "\n- 另外，这是隔了一段时间后的新一轮，重写时请顺口接上这件事，不要丢掉：\n"
+                    f"{handoff_hint}"
+                )
         retry_messages = list(messages[:-1]) + [
-            {"role": "system", "content": build_retry_instruction(violations)},
+            {"role": "system", "content": instruction},
             messages[-1],
         ]
         kwargs = self._completion_kwargs(retry_messages, user_message, stream=False)
@@ -962,7 +973,7 @@ class ChatEngine:
             else:
                 violations = self._reply_quality_violations(user_id, user_message, reply)
                 if violations:
-                    retried = self._retry_reply_for_quality(messages, user_message, violations)
+                    retried = self._retry_reply_for_quality(messages, user_message, violations, user_id=user_id)
                     candidate = retried or reply
                     remaining = self._reply_quality_violations(user_id, user_message, candidate)
                     reply = repair_unresolved_style(
@@ -1103,7 +1114,7 @@ class ChatEngine:
 
                 if retry_violations:
                     # 首句就被否决：整段重写一次，再把重写稿按句放行
-                    retried = self._retry_reply_for_quality(messages, user_message, retry_violations)
+                    retried = self._retry_reply_for_quality(messages, user_message, retry_violations, user_id=user_id)
                     candidate = repaired_candidate(retried or raw_draft, retry_violations)
                     for sentence in iter_candidate_sentences(candidate):
                         if stop_requested():

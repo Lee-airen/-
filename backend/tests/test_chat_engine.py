@@ -1435,6 +1435,33 @@ class ChatEngineTests(unittest.TestCase):
         policy = self._last_system_message(messages)
         self.assertNotIn("上次聊到哪", policy)
 
+    def test_cold_greeting_retry_keeps_session_handoff_hint(self):
+        """问候初稿偏冷被重写时，重写指令里要带上“上次聊到哪”，避免兜底成泛泛问候。"""
+        self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
+        self.engine._commit_history("u1", "我明天要去参加活动", "活动怎么样，还顺利吗？")
+        for item in self.engine._get_history("u1"):
+            item["ts"] = item["ts"] - 3 * 3600
+
+        cold = "晚上好呀。今天过得怎么样？"
+        cold_chunk = SimpleNamespace(
+            choices=[SimpleNamespace(delta=SimpleNamespace(content=cold))]
+        )
+        warm_response = summary_response("知夏，晚上好呀。今天的活动后来怎么样了？")
+        with mock.patch.object(
+            self.engine.client.chat.completions,
+            "create",
+            side_effect=[iter([cold_chunk]), warm_response],
+        ) as create, mock.patch.object(self.engine, "_store_memory_async"):
+            reply = "".join(self.engine.chat_stream("u1", "小星姐，晚上好呀"))
+
+        self.assertEqual(reply, "知夏，晚上好呀。今天的活动后来怎么样了？")
+        retry_messages = create.call_args_list[1].kwargs["messages"]
+        retry_system = next(
+            m["content"] for m in reversed(retry_messages[:-1]) if m.get("role") == "system"
+        )
+        self.assertIn("上次", retry_system)
+        self.assertIn("我明天要去参加活动", retry_system)
+
 
 if __name__ == "__main__":
     unittest.main()

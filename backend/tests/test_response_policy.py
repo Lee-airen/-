@@ -406,6 +406,33 @@ class ResponseViolationTests(unittest.TestCase):
         policy = build_turn_response_policy("今天复习有点累", "dating", history=[])
         self.assertIn("固定档案、今日生活参考、此刻参考、当前关系进展和对话已有事实", policy)
 
+    def test_greeting_referencing_handoff_topic_is_not_cold(self):
+        hint = (
+            "- 上次（昨天）你们聊到：知夏说“我明天要去参加活动”，你回了“活动怎么样，还顺利吗？”。"
+            "现在是隔了一段时间后的新一轮，如果接得上，可以像平时一样顺口问一句后来怎么样了。"
+        )
+        reply = "知夏，晚上好呀。今天的活动后来怎么样了？"
+        # 没有 handoff 提示时只是普通问候（仍会被判冷）
+        self.assertIn(
+            "dating_greeting_cold",
+            find_response_violations(reply, "小星姐，晚上好呀", "dating", history=[]),
+        )
+        # 回扣上次聊到的事，就算没有“想你/陪你”等词，也算有对象感
+        self.assertEqual(
+            find_response_violations(
+                reply, "小星姐，晚上好呀", "dating", history=[], handoff_hint=hint
+            ),
+            [],
+        )
+        # 完全不相关的话仍然算冷问候
+        self.assertIn(
+            "dating_greeting_cold",
+            find_response_violations(
+                "晚上好呀。今天过得怎么样？", "小星姐，晚上好呀", "dating",
+                history=[], handoff_hint=hint,
+            ),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

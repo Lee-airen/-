@@ -142,3 +142,11 @@ python -m acceptance.blind_eval --old acceptance/runs/<old>.json \
   - 根据读感做了通用修复：普通对话策略补“别像旁白一样点评他这句话的长短或语气”；`scene_you_say` 补上下文前缀
   - 报告与原始 JSON 在本地 `acceptance/reports/`、`acceptance/runs/`（不入库）；后续改动以这份基线作为“旧版本”做回归与盲评对比
 - 新增用例：连续性专项 4 条（记忆更新、喜好互斥、边界冷却、跨会话情绪延续）、50 轮长对话 1 条（验证摘要触发与稳定性）；报告额外记录 `cooldown_after`、`summary_present` 与等待摘要线程完成
+- **v54 回归（bbc944f）**：63 用例 / 74 轮，暴露 4 个问题并修复：
+  1. `forbid` 跨轮误判（记忆更新首轮自然提到旧城市）→ 新增 `forbid_final` 只查末轮；
+  2. `scene_you_say` 补的上文只有 assistant 消息，触发 API 400 → 补完整 user+assistant 上文；
+  3. `persona_old_settings` 说成“自己租着”→ 身份视角明确“目前住学校宿舍”，用例加强检查；
+  4. 冷问候重写/兜底丢掉“上次聊到哪”→ 重写指令带上 handoff 提示，冷问候判定允许“回扣上次话题”（排除“怎么样/今天”等泛词），兜底不再误伤。
+- **v55 回归（97fe902）**：63 用例 / 74 轮，pass 27 / fail 0 / manual 36 / error 0；`memx_handoff` 重写后正确接上“你要去参加活动的事”；`cont_cross_session_mood` 隔几小时回来仍问“下午被老师说完那事缓过来一点没有”。
+- 已生成 A/B 盲评表 `acceptance/reports/blind-baseline-vs-v55.md`（基线 vs v55，59 条打乱顺序，密钥单独存放），待评价者盲选。
+- 真实历史采样：已生成 `acceptance/real/real_samples_v1.json`（dev 16 / holdout 8，seed 20261223，samples_hash 9b01cb8a2d1a）；`--suite real-dev` 已跑通 16 条 0 错；**holdout 保持封存**，正式验收再跑。

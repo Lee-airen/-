@@ -90,6 +90,37 @@ def _assistant_question_streak(history, limit: int = QUESTION_STREAK_TURNS) -> i
     return streak
 
 
+# 泛问句/虚词二元组：不算“回扣了上次聊到的事”
+_HANDOFF_STOP_GRAMS = frozenset({
+    "怎么", "么样", "什么", "为什", "是不", "不是", "要不", "好不", "行不", "对不",
+    "可以", "今天", "明天", "昨天", "现在", "刚才", "你们", "我们", "咱们", "知夏", "小星",
+})
+
+
+def _references_handoff(text: str, handoff_hint: str = "") -> bool:
+    """
+    恋人问候是否在回扣“上次聊到的事”。
+    从 handoff 提示里的引号摘录取二元组（排除“怎么样/什么/今天”这类泛词），
+    与回复有 ≥1 个实词二元组重合即算有对象感——
+    避免“晚上好呀。今天的活动后来怎么样了？”被误判成冷问候，也不让泛问句蒙混过关。
+    """
+    excerpts = re.findall(r"“([^”]+)”", handoff_hint or "")
+    if not excerpts:
+        return False
+    grams = set()
+    for piece in excerpts:
+        clean = _TIDY_RE.sub("", piece)
+        if len(clean) >= 2:
+            grams |= {clean[i:i + 2] for i in range(len(clean) - 1)}
+    grams -= _HANDOFF_STOP_GRAMS
+    reply_clean = _TIDY_RE.sub("", text or "")
+    if len(reply_clean) < 2:
+        return False
+    reply_grams = {reply_clean[i:i + 2] for i in range(len(reply_clean) - 1)}
+    reply_grams -= _HANDOFF_STOP_GRAMS
+    return bool(grams & reply_grams)
+
+
 def build_turn_response_policy(
     user_message: str,
     relationship_status: str = "secret_crush",
@@ -225,6 +256,7 @@ def find_response_violations(
     transition_changed: bool = False,
     boundary_cooldown: bool = False,
     grounding_text: str = "",
+    handoff_hint: str = "",
 ) -> list[str]:
     """
     高置信检查生成草稿是否明显违反本轮硬约束。
@@ -277,8 +309,12 @@ def find_response_violations(
     # 3) 恋人问候至少要有对象感：亲昵/温度，或回扣真实的共同约定。
     #    不再按轮次强查称呼/亲昵——那会把回复变成机械的“知夏，我在呢。”。
     elif greeting and status == "dating":
-        # 只有“晚上好，知夏。”仍只是换了称呼的寒暄，必须有惦记/亲昵或真实共同约定回扣。
-        if not (INTIMACY_MARKERS_RE.search(text) or _WARM_REFERENCE_RE.search(text)):
+        # 只有“晚上好，知夏。”仍只是换了称呼的寒暄，必须有惦记/亲昵、真实共同约定，或回扣“上次聊到哪”。
+        if not (
+            INTIMACY_MARKERS_RE.search(text)
+            or _WARM_REFERENCE_RE.search(text)
+            or _references_handoff(text, handoff_hint)
+        ):
             violations.append("dating_greeting_cold")
 
     # 去重，保留检查顺序。
