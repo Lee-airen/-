@@ -18,6 +18,7 @@ DEFAULTS = {
     "show_message_avatars": True,
     "send_key": "enter",
     "show_avatar_stage": True,
+    "proactive_enabled": True,
 }
 
 _ENUM_VALUES = {
@@ -28,6 +29,7 @@ _BOOLEAN_KEYS = {
     "reduced_motion",
     "show_message_avatars",
     "show_avatar_stage",
+    "proactive_enabled",
 }
 
 

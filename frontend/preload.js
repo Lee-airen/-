@@ -50,6 +50,12 @@ contextBridge.exposeInMainWorld('api', {
   getEmotion: (userId) =>
     ipcRenderer.invoke('emotion:get', userId),
 
+  // ===== 主动消息 =====
+
+  // 轮询小星的主动消息（到点才会生成一条，否则 message 为 null）
+  pollProactive: (userId) =>
+    ipcRenderer.invoke('proactive:poll', userId),
+
   // ===== 关系进展 =====
 
   getRelationship: (userId) =>

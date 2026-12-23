@@ -233,6 +233,23 @@ test('流式失败显示友好提示，点重试复用上一条用户消息且�
   assert.equal(doc.querySelector('#messages .stream-error'), null);
 });
 
+test('轮询到主动消息时追加为小星气泡，没有消息时不打扰', async () => {
+  const dom = createApp();
+  const { window } = dom;
+  const doc = window.document;
+  let payload = { message: null, reason: null, emotion: null };
+  window.api.pollProactive = async () => payload;
+
+  await window.pollProactive();
+  assert.equal(doc.querySelectorAll('#messages .message.bot').length, 0);
+
+  payload = { message: '突然想起你说的面试，后来怎么样啦？', reason: 'followup', emotion: null };
+  await window.pollProactive();
+  const bots = doc.querySelectorAll('#messages .message.bot');
+  assert.equal(bots.length, 1);
+  assert.equal(bots[0].querySelector('.bubble').textContent, '突然想起你说的面试，后来怎么样啦？');
+});
+
 test('中文输入法组合态 Enter 不触发发送，普通 Enter 正常发送', async () => {
   const dom = createApp();
   const { window } = dom;

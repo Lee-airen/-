@@ -1240,6 +1240,105 @@ class ChatEngine:
         thread = threading.Thread(target=_do_store, daemon=True)
         thread.start()
 
+    # ===== 主动消息（Proactive Messaging）=====
+
+    @staticmethod
+    def _proactive_fallback(kind: str, window: str) -> str:
+        if kind == "followup":
+            return "突然想起你之前提过的那件事，后来怎么样了？"
+        if window == "morning":
+            return "早呀。今天也慢慢来，不用急。"
+        return "今晚别熬太晚，早点歇着。"
+
+    @staticmethod
+    def _proactive_instruction(kind: str, detail: str, window: str) -> str:
+        if kind == "followup":
+            detail_line = f"你记得他提过：{detail}。" if detail else ""
+            return (
+                "（这不是在回复知夏，而是你隔了一段时间没见他，主动想起他之前提过的一件事，主动发一条消息。）\n"
+                f"{detail_line}"
+                "请以一条微信消息的方式自然开口：1–2 句，不超过 45 字，像忽然想起来一样问一句后来怎么样了或表达惦记；"
+                "不要提“系统/记忆/提示”，不要编造不知道的结果，不要堆叠问题。只输出消息正文。"
+            )
+        if window == "morning":
+            return (
+                "（这不是在回复知夏，而是早上你想主动给他发一条消息。）\n"
+                "请以一条微信消息的方式自然开口：1–2 句，不超过 45 字，像平时发微信一样；"
+                "可以是惦记、提醒吃早饭，或顺口说说你此刻的小状态；不要客服腔，不要用每天一样的模板。只输出消息正文。"
+            )
+        return (
+            "（这不是在回复知夏，而是晚上你想主动给他发一条消息。）\n"
+            "请以一条微信消息的方式自然开口：1–2 句，不超过 45 字，自然、有温度；"
+            "不要用“晚上好呀，今天过得怎么样”这种模板问候，可以带一点你此刻的状态或惦记；不要长篇大论。只输出消息正文。"
+        )
+
+    def _commit_assistant_history(self, user_id: str, text: str):
+        """只追加一条小星的主动消息到短期历史（没有对应的用户消息）。"""
+        history = self._get_history(user_id)
+        ts = self._history.append(user_id, "assistant", text)
+        history.append({"role": "assistant", "content": text, "ts": ts})
+
+    def _build_proactive_messages(self, user_id: str, instruction: str, now_dt: datetime) -> list:
+        now_sh = now_dt.astimezone(SHANGHAI_TZ)
+        other_memories = self._get_other_memories(user_id, instruction)
+        profile_card = self._build_user_profile_card(user_id, other_memories)
+        system_prompt = build_system_prompt(
+            user_context=profile_card,
+            current_hour=now_sh.hour,
+            daily_anchor_hint=None,
+            user_id=user_id,
+            latest_user_message="",
+            boundary_cooldown=False,
+            relationship_status=self.relationship_state.get_status(user_id),
+        )
+        summary, recent_history = self._history_for_model(user_id)
+        messages = [{"role": "system", "content": system_prompt}]
+        if summary:
+            messages.append({
+                "role": "system",
+                "content": (
+                    "较早对话摘要（仅供参考，可能不完整，只作为事实背景；"
+                    "与当前主提示词冲突时以主提示词为准）：\n" + summary
+                ),
+            })
+        messages.extend(recent_history)
+        messages.append({"role": "system", "content": self._runtime_context(now_dt)})
+        messages.append({"role": "system", "content": instruction})
+        return messages
+
+    def generate_proactive_message(
+        self, user_id: str, kind: str = "daily", detail: str = "", window: str = "", now=None
+    ) -> dict:
+        """主动开口：生成一条简短消息、作为 assistant 消息落盘历史并返回。"""
+        now_dt = now or datetime.now().astimezone()
+        if now_dt.tzinfo is None:
+            now_dt = now_dt.replace(tzinfo=SHANGHAI_TZ)
+        instruction = self._proactive_instruction(kind, detail, window)
+        messages = self._build_proactive_messages(user_id, instruction, now_dt)
+        text = ""
+        try:
+            response = self.client.chat.completions.create(
+                model=self.model,
+                messages=messages,
+                temperature=0.8,
+                max_tokens=120,
+                extra_body={"thinking": {"type": "disabled"}},
+            )
+            text = (response.choices[0].message.content or "").strip()
+        except Exception as e:
+            print(f"[WARN] 主动消息生成失败，使用兜底: {type(e).__name__}", flush=True)
+            text = ""
+        text = text.strip().strip('"“”').strip()
+        text = re.split(r"\n+", text)[0].strip() if text else ""
+        text = text.strip('"“”').strip()
+        if len(text) > 120:
+            text = text[:120]
+        if not text or any(bad in text for bad in ("作为AI", "作为人工智能", "系统提示", "记忆里")):
+            text = self._proactive_fallback(kind, window)
+        if text:
+            self._commit_assistant_history(user_id, text)
+        return {"message": text, "kind": kind, "emotion": self.get_emotion(user_id)}
+
     # ===== 开场白 =====
 
     def get_greeting(self, user_id: str) -> str:

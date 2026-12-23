@@ -292,6 +292,20 @@ ipcMain.handle('emotion:get', async (event, userId) => {
   }
 });
 
+// ===== 主动消息 IPC =====
+
+ipcMain.handle('proactive:poll', async (event, userId) => {
+  try {
+    const response = await fetch(
+      `${BASE_URL}/api/proactive/${encodeURIComponent(userId)}`
+    );
+    if (!response.ok) return { message: null, reason: null };
+    return await response.json();
+  } catch (error) {
+    return { message: null, reason: null, error: error.message };
+  }
+});
+
 // ===== 关系进展 IPC =====
 
 ipcMain.handle('relationship:get', async (event, userId) => {

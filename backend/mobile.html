@@ -538,8 +538,27 @@
     if (event.target === els.memoryMask) els.memoryMask.classList.add('hidden');
   });
 
+  // ===== 主动消息轮询 =====
+  // 后端按“每天最多一条 + 安静时段不发 + 距上次对话足够久”决定是否到点
+  async function pollProactive() {
+    if (state.isSending) return;
+    try {
+      const res = await api('/api/proactive/' + encodeURIComponent(userId));
+      const data = await res.json();
+      if (data && data.message) {
+        addRow('bot', data.message);
+      }
+    } catch (error) {
+      /* 轮询失败不打扰用户 */
+    }
+  }
+
   els.userLabel.textContent = userId;
   loadHistory();
+  setInterval(pollProactive, 60000);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) pollProactive();
+  });
 })();
 </script>
 </body>

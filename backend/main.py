@@ -14,6 +14,7 @@ from dotenv import load_dotenv
 
 from chat_engine import ChatEngine, ChatModelError
 from mobile_access import mobile_access_allowed
+from proactive_service import ProactiveService
 
 # 加载 .env 中的 API Key
 load_dotenv()
@@ -56,6 +57,7 @@ if not API_KEY:
 
 _DATA_DIR = os.getenv("XIAOXING_DATA_DIR", "").strip() or None
 engine = ChatEngine(api_key=API_KEY, data_dir=_DATA_DIR)
+proactive_service = ProactiveService(engine, data_dir=_DATA_DIR)
 
 
 # ===== 工具 =====
@@ -98,6 +100,7 @@ class SettingsUpdate(BaseModel):
     show_message_avatars: Optional[bool] = None
     send_key: Optional[Literal["enter", "ctrl_enter"]] = None
     show_avatar_stage: Optional[bool] = None
+    proactive_enabled: Optional[bool] = None
 
 
 # ===== 手机网页版入口 =====
@@ -265,6 +268,14 @@ def reset_relationship(user_id: str):
 def get_emotion(user_id: str):
     """读取小星当前心情与最近一轮用户情绪参考"""
     return engine.get_emotion(user_id)
+
+
+# ===== 主动消息 API =====
+
+@app.get("/api/proactive/{user_id}")
+def poll_proactive(user_id: str):
+    """前端轮询入口：到点则生成一条主动消息并返回，否则 message 为 null。"""
+    return proactive_service.poll(user_id)
 
 
 # ===== 界面设置 API =====

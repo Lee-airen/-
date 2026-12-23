@@ -8,6 +8,7 @@ const DEFAULT_SETTINGS = Object.freeze({
   show_message_avatars: true,
   send_key: 'enter',
   show_avatar_stage: true,
+  proactive_enabled: true,
 });
 
 const MOOD_LABELS = Object.freeze({
@@ -60,6 +61,7 @@ const state = {
   pendingFinish: null,    // { suffix }：上游已结束，等队列播完再收尾
   unsubStream: null,      // 取消事件订阅的函数
   lastUserMessage: '',    // 最近一次用户消息，失败后“重试”复用
+  proactiveTimer: null,   // 主动消息轮询定时器
 };
 
 // ===== DOM 元素 =====
@@ -141,7 +143,7 @@ function normalizeSettings(raw) {
   if (['enter', 'ctrl_enter'].includes(raw.send_key)) {
     settings.send_key = raw.send_key;
   }
-  ['reduced_motion', 'show_message_avatars', 'show_avatar_stage'].forEach((key) => {
+  ['reduced_motion', 'show_message_avatars', 'show_avatar_stage', 'proactive_enabled'].forEach((key) => {
     if (typeof raw[key] === 'boolean') settings[key] = raw[key];
   });
   return settings;
@@ -811,6 +813,24 @@ function handleStreamEvent(evt) {
   }
 }
 
+// ===== 主动消息轮询 =====
+// 后端按“每天最多一条 + 安静时段不发 + 距上次对话足够久”决定是否到点；
+// 这里只负责定时问一下，有消息就当作小星新发来的气泡展示。
+const PROACTIVE_POLL_MS = 60_000;
+
+async function pollProactive() {
+  if (state.isSending || !window.api || typeof window.api.pollProactive !== 'function') return;
+  if (typeof document !== 'undefined' && document.hidden) return;
+  try {
+    const result = await window.api.pollProactive(state.userId);
+    if (!result || !result.message) return;
+    addMessage('bot', result.message, getTimeStr());
+    if (result.emotion) applyEmotionMeta(result.emotion);
+  } catch (error) {
+    /* 轮询失败不打扰用户，下次再试 */
+  }
+}
+
 // 重启后端后回填聊天区，让界面和模型的上下文一致
 async function loadHistory() {
   try {
@@ -1117,6 +1137,14 @@ async function init() {
         addMessage('bot', greeting.greeting);
       }
     }
+
+    // 定时轮询主动消息（切回窗口时也问一次）
+    if (!state.proactiveTimer) {
+      state.proactiveTimer = setInterval(pollProactive, PROACTIVE_POLL_MS);
+    }
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) pollProactive();
+    });
 
     // 如果记忆系统可用，显示提示
     if (health.memory_available) {
