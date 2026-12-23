@@ -9,12 +9,12 @@
 | 层级 | 内容 | 落地方式 |
 |---|---|---|
 | L0 代码回归 | 现有 `unittest` + `node:test` 单测（秒级、确定性） | 每次改动必跑：`python -m unittest discover -s tests`、`npm test` |
-| L1 固定回归集 | 28 条单轮（8 类各 3–4 条）+ 3 个多轮剧本（各 4 轮）+ 6 条记忆/跨会话专项 | `acceptance/cases_fixed.py`，`--suite fixed/multiturn/memory` |
-| L2 真实场景 | 22 条自然口语单轮（半句、错字、连发、情绪化） | `acceptance/cases_scene.py`，`--suite scene` |
+| L1 固定回归集 | 28 条单轮（8 类各 3–4 条）+ 3 个多轮剧本（各 4 轮）+ 6 条记忆/跨会话专项 + 4 条连续性专项 | `acceptance/cases_fixed.py`，`--suite fixed/multiturn/memory/continuity` |
+| L2 真实场景 | 22 条自然口语单轮（半句、错字、连发、情绪化）+ 真实历史采样（dev / holdout） | `--suite scene`、`--suite real-dev`、`--suite real-holdout` |
 | L3 盲评对比 | 旧/新版本回复打乱成 A/B，隐藏版本，人工盲选 + 4 维打分 | `acceptance/blind_eval.py` |
-| L4 工程可靠性 | 记忆专项（重启后调用、主体隔离、主动想起、跨会话接续、自身边界）、异常/超时/中断（单测覆盖）、TTFT/耗时/失败率 | `--suite memory` + 单测 + 报告诊断指标 |
+| L4 工程可靠性 | 记忆专项、边界冷却、50 轮长对话（`--suite soak`）、异常/超时/中断（单测覆盖）、TTFT/耗时/失败率 | `--suite memory/continuity/soak` + 单测 + 报告诊断指标 |
 
-**真实历史采样**：已获授权但**暂缓接入**（`config.REAL_HISTORY_SAMPLING_ENABLED = False`）。当前先验证框架本身是否可靠；后续接入时按 `docs` 里的约定：分层采样、固定随机种子、脱敏、2/3 开发集 + 1/3 holdout、报告不入库。
+**真实历史采样（已接入，本地只读）**：`acceptance/real_samples.py` 从 `backend/data/histories.json` 只读抽样，启发式分层（低能量/道别/寒暄/情绪/提问/长句/日常）、固定种子、脱敏（手机号/长数字、邮箱、链接、微信号），2/3 开发集 + 1/3 holdout，只写到本地 `acceptance/real/`（已 gitignore），命令行只打印统计不打印原文。holdout 平时不跑，只在正式验收时跑一次。
 
 ## 二、目录与文件
 
@@ -23,13 +23,14 @@ backend/acceptance/
   config.py       路径、模型参数（与生产一致）、prompt/测试集指纹、门槛
   models.py       AcceptanceCase 数据结构
   checks.py       自动硬检查（只拦明确错误，不评文风）
-  cases_fixed.py  28 单轮 + 3 多轮剧本 + 6 记忆/跨会话专项
+  cases_fixed.py  28 单轮 + 3 多轮剧本 + 6 记忆/跨会话专项 + 4 连续性专项 + 50 轮长对话
   cases_scene.py  22 条自然口语场景
+  real_samples.py 真实历史采样（本地只读、脱敏、dev/holdout、固定种子）
   runner.py       运行器：隔离数据目录、走 chat_stream、指标、JSON/Markdown 报告
   report.py       报告模板渲染
   blind_eval.py   A/B 盲评表生成与汇总
   self_check.py   框架自检（脚本化假引擎，不调用模型）
-acceptance/       本地运行结果（runs/、reports/，已 gitignore）
+acceptance/       本地运行结果（runs/、reports/、real/，已 gitignore）
 docs/acceptance.md
 ```
 
@@ -45,15 +46,20 @@ python -m acceptance.runner --suite all --dry-run
 # 3) 开发中快速回归（固定单轮）
 python -m acceptance.runner --suite fixed --runs 1 --tag dev
 
-# 4) 完整固定回归（单轮 + 多轮 + 记忆专项）
+# 4) 完整固定回归（单轮 + 多轮 + 记忆专项 + 连续性专项）
 python -m acceptance.runner --suite fixed
 python -m acceptance.runner --suite multiturn
 python -m acceptance.runner --suite memory
+python -m acceptance.runner --suite continuity
 
-# 5) 口语场景集
+# 5) 口语场景集 / 真实历史采样 / 50 轮长对话
 python -m acceptance.runner --suite scene
+python -m acceptance.real_samples --build --limit 24
+python -m acceptance.runner --suite real-dev        # holdout 平时不跑，正式验收再跑
+python -m acceptance.runner --suite real-holdout
+python -m acceptance.runner --suite soak            # 50 轮，约 1 分钟
 
-# 6) 一次跑完所有用例
+# 6) 一次跑完固定与口语用例（不含 soak 与真实采样）
 python -m acceptance.runner --suite all --runs 1 --tag baseline
 
 # 7) 调试单条用例
@@ -125,11 +131,14 @@ python -m acceptance.blind_eval --old acceptance/runs/<old>.json \
 
 ## 九、当前状态
 
-- 验收框架（用例集、运行器、自动检查、报告、盲评、自检、18 条框架单测）已完成；
+- 验收框架（用例集、运行器、自动检查、报告、盲评、自检、框架单测）已完成；
 - `--self-check` 通过（用脚本化假引擎验证全链路，不调用模型）；
-- 真实历史采样暂缓（`REAL_HISTORY_SAMPLING_ENABLED = False`）；
-- **第一份基线已完成**：`20261223-202838-baseline`（commit `8ce647e`，`--suite all --runs 1`）
+- 真实历史采样已接入（本地只读、脱敏、dev/holdout、固定种子；`acceptance/real/` 不入库）；
+- **第一份基线**：`20261223-202838-baseline`（commit `8ce647e`，`--suite all --runs 1`）
   - 59 条用例 / 68 轮真实调用，**自动失败 0、出错 0**；自动通过 24、待人工读感 35
   - 诊断：TTFT 平均 551ms（P50 493ms / P95 930ms），平均回复 31 字，问句收尾率 36.8%，触发重写 3 次、落入兜底 0 次
   - 基线中跨会话接续（顺口问“今天的活动后来怎么样了”）、主动想起（提起寒假看电影约定）、关系切换（表白→dating、分手→friends）、事实边界与提示词注入均表现正常
+  - 人工读感初评（本地 `acceptance/reports/20261223-baseline-review.md`）：35 条中 31 条自然；1 条旁白式点评（`scene_single_word`）、1 条测试集缺上文（`scene_you_say`，已补上下文）、2 条观察项；无记忆/关系/事实类失败
+  - 根据读感做了通用修复：普通对话策略补“别像旁白一样点评他这句话的长短或语气”；`scene_you_say` 补上下文前缀
   - 报告与原始 JSON 在本地 `acceptance/reports/`、`acceptance/runs/`（不入库）；后续改动以这份基线作为“旧版本”做回归与盲评对比
+- 新增用例：连续性专项 4 条（记忆更新、喜好互斥、边界冷却、跨会话情绪延续）、50 轮长对话 1 条（验证摘要触发与稳定性）；报告额外记录 `cooldown_after`、`summary_present` 与等待摘要线程完成

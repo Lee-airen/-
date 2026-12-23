@@ -20,9 +20,11 @@ from acceptance.blind_eval import (  # noqa: E402
 )
 from acceptance.cases_fixed import (  # noqa: E402
     ALL_FIXED_CASES,
+    CONTINUITY_CASES,
     FIXED_SINGLE_CASES,
     MEMORY_CASES,
     MULTITURN_SCRIPTS,
+    SOAK_CASES,
 )
 from acceptance.cases_scene import SCENE_CASES  # noqa: E402
 from acceptance.checks import case_status, evaluate_checks  # noqa: E402
@@ -40,8 +42,11 @@ class AcceptanceCaseSetTests(unittest.TestCase):
         self.assertEqual(len(FIXED_SINGLE_CASES), 28)
         self.assertEqual(len(MULTITURN_SCRIPTS), 3)
         self.assertEqual(len(MEMORY_CASES), 6)
+        self.assertEqual(len(CONTINUITY_CASES), 4)
         self.assertEqual(len(SCENE_CASES), 22)
-        all_cases = ALL_FIXED_CASES + SCENE_CASES
+        self.assertEqual(len(SOAK_CASES), 1)
+        self.assertEqual(len(SOAK_CASES[0].turns), 50)
+        all_cases = ALL_FIXED_CASES + SCENE_CASES + SOAK_CASES
         ids = [case.id for case in all_cases]
         self.assertEqual(len(ids), len(set(ids)))
 

@@ -90,6 +90,8 @@ class TurnResponsePolicyTests(unittest.TestCase):
         # 允许短、犹豫、不确定：不必每轮都给完整答案或建议。
         self.assertIn("拿不准就直说“不知道诶”或“让我想想”", policy)
         self.assertIn("不用每轮都给完整答案或建议", policy)
+        # 不做旁白式点评（基线里出现过“话只说了两个字”）。
+        self.assertIn("别像旁白一样点评他这句话的长短或语气", policy)
 
     def test_turn_policy_gives_short_tone_examples_per_scene(self):
         # 用一两句“像这样”的示范替代纯禁令，模型更容易抓住口吻。

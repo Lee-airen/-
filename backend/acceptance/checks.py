@@ -14,7 +14,10 @@ GLOBAL_FORBID = (
 )
 
 
-def evaluate_checks(case, replies, *, relationship_status=None, memories=None, error=None) -> list:
+def evaluate_checks(
+    case, replies, *, relationship_status=None, memories=None, error=None,
+    cooldown_after=None, summary_present=None,
+) -> list:
     """返回检查结果列表：[{name, passed, detail}]。"""
     results = []
     combined = "\n".join(replies or [])
@@ -69,6 +72,24 @@ def evaluate_checks(case, replies, *, relationship_status=None, memories=None, e
             "name": "memory_absent",
             "passed": not present,
             "detail": ("不应写入：" + "、".join(present)) if present else "",
+        })
+
+    expected_cooldown = case.checks.get("cooldown_after")
+    if expected_cooldown is not None:
+        passed = bool(cooldown_after) == bool(expected_cooldown)
+        results.append({
+            "name": "cooldown_after",
+            "passed": passed,
+            "detail": "" if passed else f"期望 cooldown={expected_cooldown}，实际 {cooldown_after}",
+        })
+
+    expected_summary = case.checks.get("summary_present")
+    if expected_summary is not None:
+        passed = bool(summary_present) == bool(expected_summary)
+        results.append({
+            "name": "summary_present",
+            "passed": passed,
+            "detail": "" if passed else f"期望 summary={expected_summary}，实际 {summary_present}",
         })
 
     return results

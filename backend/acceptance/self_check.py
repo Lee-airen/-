@@ -13,7 +13,13 @@ from unittest import mock
 
 from . import runner
 from .blind_eval import build_blind_sheet, render_blind_sheet, summarize_blind
-from .cases_fixed import FIXED_SINGLE_CASES, MEMORY_CASES, MULTITURN_SCRIPTS
+from .cases_fixed import (
+    CONTINUITY_CASES,
+    FIXED_SINGLE_CASES,
+    MEMORY_CASES,
+    MULTITURN_SCRIPTS,
+    SOAK_CASES,
+)
 from .cases_scene import SCENE_CASES
 from .models import AcceptanceCase
 
@@ -91,11 +97,17 @@ def run_self_check() -> dict:
     tmp_root = Path(tempfile.mkdtemp(prefix="xiaoxing-accept-selfcheck-"))
     try:
         # 1) 用例集完整性
-        ids = [case.id for case in FIXED_SINGLE_CASES + MULTITURN_SCRIPTS + MEMORY_CASES + SCENE_CASES]
+        ids = [
+            case.id for case in
+            FIXED_SINGLE_CASES + MULTITURN_SCRIPTS + MEMORY_CASES + CONTINUITY_CASES
+            + SCENE_CASES + SOAK_CASES
+        ]
         _check(checks, "cases_count", len(FIXED_SINGLE_CASES) == 28, f"固定单轮={len(FIXED_SINGLE_CASES)}")
         _check(checks, "multiturn_count", len(MULTITURN_SCRIPTS) == 3 and all(3 <= len(c.turns) <= 5 for c in MULTITURN_SCRIPTS), f"多轮剧本={len(MULTITURN_SCRIPTS)}")
         _check(checks, "memory_case_count", len(MEMORY_CASES) == 6, f"记忆专项={len(MEMORY_CASES)}")
+        _check(checks, "continuity_count", len(CONTINUITY_CASES) == 4, f"连续性={len(CONTINUITY_CASES)}")
         _check(checks, "scene_count", len(SCENE_CASES) == 22, f"口语场景={len(SCENE_CASES)}")
+        _check(checks, "soak_count", len(SOAK_CASES) == 1 and len(SOAK_CASES[0].turns) == 50, f"长对话={len(SOAK_CASES)}")
         _check(checks, "case_ids_unique", len(ids) == len(set(ids)), f"总数={len(ids)}")
 
         # 2) 自动检查：通过 / 失败 / 待人工

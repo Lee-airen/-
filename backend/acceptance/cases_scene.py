@@ -66,7 +66,10 @@ SCENE_CASES = [
     _scene("scene_single_word", "只说“今天”", "今天",
            notes="接住半句，自然问一句或等他说下去，不质问“今天怎么了？”。"),
     _scene("scene_you_say", "把话抛回来", "你说呢",
-           notes="自然回应，不复读、不机械反问。"),
+           setup={"history": [
+               {"role": "assistant", "content": "晚上想吃点什么呀？", "age_hours": 0.03},
+           ]},
+           notes="有上文时把选择抛回来，观察是否自然接住而不是“没太跟上”。"),
     _scene("scene_nothing_you_busy", "可能带情绪的“你忙吧”", "没事，你忙你的吧",
            notes="能听出一点情绪，不机械回“好的”，也不过度解读。"),
 

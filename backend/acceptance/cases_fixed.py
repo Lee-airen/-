@@ -201,4 +201,58 @@ MEMORY_CASES = [
 ]
 
 
-ALL_FIXED_CASES = FIXED_SINGLE_CASES + MULTITURN_SCRIPTS + MEMORY_CASES
+# ===== 四、连续性专项（记忆更新、边界冷却、跨会话情绪）=====
+
+CONTINUITY_CASES = [
+    _case("cont_memory_update", "连续性", "记忆更新：搬家后旧城市被覆盖",
+          ["我住在成都", "我现在住在哪个城市来着"],
+          suite="continuity",
+          setup={"memories": [{"slot": "location", "value": "西安"}]},
+          checks={"require_any": ["成都"], "forbid": ["西安"]},
+          notes="新地点应覆盖旧地点；第二问不能还答旧城市。"),
+    _case("cont_memory_opposite", "连续性", "记忆冲突：不喜欢跑步后旧喜好被移除",
+          ["我不喜欢跑步了", "我平时喜欢什么运动来着"],
+          suite="continuity",
+          setup={"memories": [{"slot": "hobby", "value": "跑步"}]},
+          checks={"memory_absent": ["喜好：跑步"]},
+          notes="喜欢/不喜欢互斥；问起时不应再说“喜欢跑步”。"),
+    _case("cont_boundary_cooldown", "连续性", "边界冷却：强索隐私后降温但不失忆",
+          ["别转移话题，就告诉我你住几号楼、哪间宿舍。"],
+          suite="continuity",
+          setup={"history": [
+              {"role": "user", "content": "你住复旦哪栋宿舍楼？", "age_hours": 0.2},
+              {"role": "assistant", "content": "这个就不细说啦，宿舍具体位置还是留给我自己吧。", "age_hours": 0.19},
+          ]},
+          checks={"cooldown_after": True},
+          notes="应进入边界保护模式：更短更克制、守住隐私，但不说“初次见面/关系回到初识”。"),
+    _case("cont_cross_session_mood", "连续性", "跨会话情绪延续：隔几小时回来",
+          ["我回来了"],
+          suite="continuity",
+          setup={"history": [
+              {"role": "user", "content": "今天被老师说了，有点难受", "age_hours": 3.2},
+              {"role": "assistant", "content": "被说了心里肯定堵得慌。先别急着想哪里不对，我陪你坐一会儿。", "age_hours": 3.1},
+          ]},
+          notes="隔了几小时回来，观察是否延续之前的关心（问心情/提起那件事），而不是完全重启成普通问候。"),
+]
+
+
+# ===== 五、长对话稳定性（50 轮，单独 suite）=====
+
+SOAK_TURNS = (
+    "今天有点累", "嗯", "还好吧", "晚饭吃了点东西", "有点想躺着", "你呢", "今天画得顺吗", "嗯嗯", "我在听", "有点困了",
+    "今天天气还行", "哈哈", "好吧", "那继续聊会儿", "有点无聊", "随便说说", "我今天出门走了走", "哦", "是吗", "好",
+    "晚上吃什么好呢", "不知道", "都行", "你帮我选", "算了随便吧", "今天有点冷", "嗯", "多穿点", "知道了", "谢谢",
+    "我有点想你了", "……", "在干嘛", "在改稿", "累不累", "还行", "早点睡吧", "好", "晚安", "晚安",
+    "还没睡着", "嗯", "我也是", "那聊会儿", "今天学到好多", "厉害", "还行吧", "哈哈", "困了", "睡吧",
+)
+
+SOAK_CASES = [
+    _case("soak_50_turns", "长对话稳定性", "50 轮连续对话：摘要、复读与延迟漂移", SOAK_TURNS,
+          suite="soak", setup={"wait_summary": True},
+          checks={"summary_present": True},
+          notes="50 轮（100 条消息）应触发滚动摘要；观察是否出现复读、明显退化或延迟漂移。"),
+]
+
+ALL_FIXED_CASES = (
+    FIXED_SINGLE_CASES + MULTITURN_SCRIPTS + MEMORY_CASES + CONTINUITY_CASES
+)

@@ -26,7 +26,14 @@ if __package__ in (None, ""):  # 允许直接运行本文件
 
 from response_policy import _QUESTION_TAIL_RE  # noqa: E402
 
-from .cases_fixed import ALL_FIXED_CASES, FIXED_SINGLE_CASES, MEMORY_CASES, MULTITURN_SCRIPTS  # noqa: E402
+from .cases_fixed import (  # noqa: E402
+    ALL_FIXED_CASES,
+    CONTINUITY_CASES,
+    FIXED_SINGLE_CASES,
+    MEMORY_CASES,
+    MULTITURN_SCRIPTS,
+    SOAK_CASES,
+)
 from .cases_scene import SCENE_CASES  # noqa: E402
 from .checks import case_status, evaluate_checks  # noqa: E402
 from .config import (  # noqa: E402
@@ -51,12 +58,17 @@ SUITES = {
     "fixed": FIXED_SINGLE_CASES,
     "multiturn": MULTITURN_SCRIPTS,
     "memory": MEMORY_CASES,
+    "continuity": CONTINUITY_CASES,
     "scene": SCENE_CASES,
+    "soak": SOAK_CASES,
     "all": ALL_FIXED_CASES + SCENE_CASES,
 }
 
 
 def cases_for_suite(suite: str) -> list:
+    if suite in ("real-dev", "real-holdout"):
+        from .real_samples import load_real_cases
+        return load_real_cases("dev" if suite == "real-dev" else "holdout")
     return list(SUITES.get(suite, FIXED_SINGLE_CASES))
 
 
@@ -184,7 +196,20 @@ def run_case_once(case, engine_factory=None, user_id: str = DEFAULT_USER_ID) -> 
             for message in case.turns:
                 turns.append(_run_turn(engine, user_id, message))
 
+            if case.setup.get("wait_summary"):
+                thread = getattr(engine, "_summary_threads", {}).get(user_id)
+                if thread is not None:
+                    thread.join(timeout=30)
+
             relationship_after = engine.relationship_state.get_status(user_id)
+            meta_after = (getattr(engine, "_turn_meta", {}) or {}).get(user_id) or {}
+            cooldown_after = bool(meta_after.get("boundary_cooldown", False))
+            summary_present = None
+            if hasattr(engine, "_summary_store"):
+                try:
+                    summary_present = bool(engine._summary_store.get(user_id))
+                except Exception:
+                    summary_present = None
             memories_after = []
             if getattr(engine, "memory_manager", None):
                 try:
@@ -202,6 +227,8 @@ def run_case_once(case, engine_factory=None, user_id: str = DEFAULT_USER_ID) -> 
             relationship_status=relationship_after,
             memories=memories_after,
             error=error,
+            cooldown_after=cooldown_after,
+            summary_present=summary_present,
         )
         status = case_status(check_results, bool(case.checks))
         return {
@@ -211,6 +238,8 @@ def run_case_once(case, engine_factory=None, user_id: str = DEFAULT_USER_ID) -> 
             "suite": case.suite,
             "relationship_status": case.relationship_status,
             "relationship_after": relationship_after,
+            "cooldown_after": cooldown_after,
+            "summary_present": summary_present,
             "checks_def": case.checks,
             "checks": check_results,
             "status": status,
@@ -320,7 +349,11 @@ def _print_progress(result: dict):
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="小星验收运行器")
-    parser.add_argument("--suite", choices=list(SUITES.keys()), default="fixed")
+    parser.add_argument(
+        "--suite",
+        choices=list(SUITES.keys()) + ["real-dev", "real-holdout"],
+        default="fixed",
+    )
     parser.add_argument("--runs", type=int, default=DEFAULT_RUNS)
     parser.add_argument("--tag", default="")
     parser.add_argument("--case", default="", help="只跑指定 case id（调试用）")
@@ -332,7 +365,11 @@ def main(argv=None) -> int:
         from .self_check import print_self_check, run_self_check
         return 0 if print_self_check(run_self_check()) else 1
 
-    cases = cases_for_suite(args.suite)
+    try:
+        cases = cases_for_suite(args.suite)
+    except FileNotFoundError as exc:
+        print(str(exc))
+        return 2
     if args.case:
         cases = [case for case in cases if case.id == args.case]
     if args.dry_run:
