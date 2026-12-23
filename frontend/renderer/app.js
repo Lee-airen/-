@@ -937,13 +937,29 @@ function handleStreamEvent(evt) {
 // 这里只负责定时问一下，有消息就当作小星新发来的气泡展示。
 const PROACTIVE_POLL_MS = 60_000;
 
+// 主动消息：可能包含 1–3 条短消息（换行分隔），后续气泡停顿 0.6–1.4 秒再弹出
+function addBotMessageWithPauses(text, timeStr) {
+  const parts = splitBubbleTexts(text);
+  const list = parts.length ? parts : [text];
+  if (state.settings.reduced_motion || list.length <= 1) {
+    list.forEach((part) => addMessage('bot', part, timeStr));
+    return;
+  }
+  addMessage('bot', list[0], timeStr);
+  let elapsed = 0;
+  list.slice(1).forEach((part) => {
+    elapsed += bubbleGapDelay();
+    setTimeout(() => addMessage('bot', part, timeStr), elapsed);
+  });
+}
+
 async function pollProactive() {
   if (state.isSending || !window.api || typeof window.api.pollProactive !== 'function') return;
   if (typeof document !== 'undefined' && document.hidden) return;
   try {
     const result = await window.api.pollProactive(state.userId);
     if (!result || !result.message) return;
-    addMessage('bot', result.message, getTimeStr());
+    addBotMessageWithPauses(result.message, getTimeStr());
     if (result.emotion) applyEmotionMeta(result.emotion);
   } catch (error) {
     /* 轮询失败不打扰用户，下次再试 */

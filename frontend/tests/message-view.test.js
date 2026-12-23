@@ -302,6 +302,43 @@ test('多气泡：清单行不拆成气泡，减少动效时同样按换行拆�
   assert.ok(text.includes('2. 再想想'));
 });
 
+test('主动消息支持多气泡：先显示第一条，停顿后再弹出第二条', async () => {
+  const dom = createApp();
+  const { window } = dom;
+  const doc = window.document;
+  window.api.pollProactive = async () => ({
+    message: '知夏，明天面试吧？\n东西都准备好了没，别熬太晚。',
+    reason: 'followup',
+    emotion: null,
+  });
+  await window.pollProactive();
+  let bots = doc.querySelectorAll('#messages .message.bot');
+  assert.equal(bots.length, 1);
+  assert.equal(bots[0].querySelector('.bubble').textContent, '知夏，明天面试吧？');
+
+  await new Promise((resolve) => setTimeout(resolve, 1600));
+  bots = doc.querySelectorAll('#messages .message.bot');
+  assert.equal(bots.length, 2);
+  assert.equal(bots[1].querySelector('.bubble').textContent, '东西都准备好了没，别熬太晚。');
+});
+
+test('主动消息多气泡在减少动效时直接全部显示', async () => {
+  const dom = createApp();
+  const { window } = dom;
+  const doc = window.document;
+  window.applySettings({ reduced_motion: true });
+  window.api.pollProactive = async () => ({
+    message: '早呀。\n今天也慢慢来，不用急。',
+    reason: 'daily',
+    emotion: null,
+  });
+  await window.pollProactive();
+  const bots = doc.querySelectorAll('#messages .message.bot');
+  assert.equal(bots.length, 2);
+  assert.equal(bots[0].querySelector('.bubble').textContent, '早呀。');
+  assert.equal(bots[1].querySelector('.bubble').textContent, '今天也慢慢来，不用急。');
+});
+
 test('轮询到主动消息时追加为小星气泡，没有消息时不打扰', async () => {
   const dom = createApp();
   const { window } = dom;

@@ -65,6 +65,8 @@ class MobilePageAssetTests(unittest.TestCase):
         self.assertIn("/api/memories/", html)
         self.assertIn("/api/greeting/", html)
         self.assertIn("/api/proactive/", html)
+        self.assertIn("showProactiveMessage", html)
+        self.assertIn("splitBubbleTexts", html)
         self.assertIn("X-Mobile-Token", html)
         self.assertIn("XIAOXING_MOBILE_TOKEN", html)
         # 默认用独立测试身份，不污染桌面端 default_user 的记录

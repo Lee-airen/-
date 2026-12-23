@@ -1296,29 +1296,33 @@ class ChatEngine:
         if kind == "followup":
             return "突然想起你之前提过的那件事，后来怎么样了？"
         if window == "morning":
-            return "早呀。今天也慢慢来，不用急。"
-        return "今晚别熬太晚，早点歇着。"
+            return "早呀。\n今天也慢慢来，不用急。"
+        return "今晚别熬太晚。\n早点歇着。"
 
     @staticmethod
     def _proactive_instruction(kind: str, detail: str, window: str) -> str:
+        multi = (
+            "想分两句说时直接换行（每条单独一行，最多 3 条）；同一句话别跨行，"
+            "不要用换行分段，也不要列清单。"
+        )
         if kind == "followup":
             detail_line = f"你记得他提过：{detail}。" if detail else ""
             return (
                 "（这不是在回复知夏，而是你隔了一段时间没见他，主动想起他之前提过的一件事，主动发一条消息。）\n"
                 f"{detail_line}"
-                "请以一条微信消息的方式自然开口：1–2 句，不超过 45 字，像忽然想起来一样问一句后来怎么样了或表达惦记；"
-                "不要提“系统/记忆/提示”，不要编造不知道的结果，不要堆叠问题。只输出消息正文。"
+                "请以微信消息的方式自然开口：总共 1–2 句，不超过 45 字，像忽然想起来一样问一句后来怎么样了或表达惦记；"
+                f"{multi}不要提“系统/记忆/提示”，不要编造不知道的结果，不要堆叠问题。只输出消息正文。"
             )
         if window == "morning":
             return (
                 "（这不是在回复知夏，而是早上你想主动给他发一条消息。）\n"
-                "请以一条微信消息的方式自然开口：1–2 句，不超过 45 字，像平时发微信一样；"
-                "可以是惦记、提醒吃早饭，或顺口说说你此刻的小状态；不要客服腔，不要用每天一样的模板。只输出消息正文。"
+                "请以微信消息的方式自然开口：总共 1–2 句，不超过 45 字，像平时发微信一样；"
+                f"{multi}可以是惦记、提醒吃早饭，或顺口说说你此刻的小状态；不要客服腔，不要用每天一样的模板。只输出消息正文。"
             )
         return (
             "（这不是在回复知夏，而是晚上你想主动给他发一条消息。）\n"
-            "请以一条微信消息的方式自然开口：1–2 句，不超过 45 字，自然、有温度；"
-            "不要用“晚上好呀，今天过得怎么样”这种模板问候，可以带一点你此刻的状态或惦记；不要长篇大论。只输出消息正文。"
+            "请以微信消息的方式自然开口：总共 1–2 句，不超过 45 字，自然、有温度；"
+            f"{multi}不要用“晚上好呀，今天过得怎么样”这种模板问候，可以带一点你此刻的状态或惦记；不要长篇大论。只输出消息正文。"
         )
 
     def _commit_assistant_history(self, user_id: str, text: str):
@@ -1358,7 +1362,7 @@ class ChatEngine:
     def generate_proactive_message(
         self, user_id: str, kind: str = "daily", detail: str = "", window: str = "", now=None
     ) -> dict:
-        """主动开口：生成一条简短消息、作为 assistant 消息落盘历史并返回。"""
+        """主动开口：生成 1–3 条短消息（换行分隔），作为一条 assistant 消息落盘历史并返回。"""
         now_dt = now or datetime.now().astimezone()
         if now_dt.tzinfo is None:
             now_dt = now_dt.replace(tzinfo=SHANGHAI_TZ)
@@ -1377,11 +1381,13 @@ class ChatEngine:
         except Exception as e:
             print(f"[WARN] 主动消息生成失败，使用兜底: {type(e).__name__}", flush=True)
             text = ""
-        text = text.strip().strip('"“”').strip()
-        text = re.split(r"\n+", text)[0].strip() if text else ""
-        text = text.strip('"“”').strip()
+        text = text.strip()
+        # 与聊天回复同一套多气泡规则：换行即下一条，空行忽略、清单行并入、最多 3 条
+        text = _normalize_bubbles_text(text, max_bubbles=3)
+        # 每条再清一次引号（模型可能把整段或单句用引号包起来）
+        text = "\n".join(part.strip().strip('"“”').strip() for part in text.split("\n")).strip()
         if len(text) > 120:
-            text = text[:120]
+            text = text[:120].rstrip()
         if not text or any(bad in text for bad in ("作为AI", "作为人工智能", "系统提示", "记忆里")):
             text = self._proactive_fallback(kind, window)
         if text:

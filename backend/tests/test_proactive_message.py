@@ -184,23 +184,42 @@ class ProactiveGenerationTests(unittest.TestCase):
         return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=text))])
 
     def test_generate_cleans_text_and_commits_assistant_only(self):
-        raw = '  “突然想起你说的面试，后来怎么样啦？”\n后面多余的一句'
+        raw = '  “知夏，明天面试吧？”\n东西都准备好了没，别熬太晚。\n'
         with mock.patch.object(
             self.engine.client.chat.completions, "create", return_value=self._response(raw)
         ) as create:
             result = self.engine.generate_proactive_message(
                 "u1", "followup", detail="近期事件：明天面试"
             )
-        self.assertEqual(result["message"], "突然想起你说的面试，后来怎么样啦？")
+        self.assertEqual(result["message"], "知夏，明天面试吧？\n东西都准备好了没，别熬太晚。")
         self.assertEqual(result["kind"], "followup")
         history = self.engine._get_history("u1")
         self.assertEqual(len(history), 1)
         self.assertEqual(history[0]["role"], "assistant")
-        self.assertEqual(history[0]["content"], "突然想起你说的面试，后来怎么样啦？")
+        self.assertEqual(history[0]["content"], result["message"])
         kwargs = create.call_args.kwargs
         self.assertTrue(all(m["role"] == "system" for m in kwargs["messages"]))
-        self.assertIn("主动", kwargs["messages"][-1]["content"])
-        self.assertIn("明天面试", kwargs["messages"][-1]["content"])
+        instruction = kwargs["messages"][-1]["content"]
+        self.assertIn("主动", instruction)
+        self.assertIn("明天面试", instruction)
+        self.assertIn("想分两句说时直接换行", instruction)
+
+    def test_generate_proactive_normalizes_bubbles(self):
+        from chat_engine import _split_bubbles
+
+        # 空行忽略、最多 3 条（第四条并入第三条）
+        raw = "早呀。\n\n今天也慢慢来，\n别急。\n第三句。\n第四句。"
+        with mock.patch.object(
+            self.engine.client.chat.completions, "create", return_value=self._response(raw)
+        ):
+            result = self.engine.generate_proactive_message("u1", "daily", window="morning")
+        self.assertEqual(result["message"], "早呀。\n今天也慢慢来，\n别急。\n第三句。\n第四句。")
+        # 按行拆：空行被去掉；最多 3 个气泡，后面并入第三条
+        parts = _split_bubbles(result["message"])
+        self.assertEqual(len(parts), 3)
+        self.assertEqual(parts[0], "早呀。")
+        self.assertEqual(parts[1], "今天也慢慢来，")
+        self.assertEqual(parts[2], "别急。\n第三句。\n第四句。")
 
     def test_generate_falls_back_on_forbidden_or_empty(self):
         for raw in ("作为AI我不能主动发消息", "   "):
@@ -221,8 +240,9 @@ class ProactiveGenerationTests(unittest.TestCase):
             side_effect=RuntimeError("network down"),
         ):
             result = self.engine.generate_proactive_message("u1", "daily", window="morning")
-        self.assertTrue(result["message"])
+        self.assertEqual(result["message"], "早呀。\n今天也慢慢来，不用急。")
         self.assertEqual(self.engine._get_history("u1")[-1]["role"], "assistant")
+        self.assertEqual(self.engine._get_history("u1")[-1]["content"], result["message"])
 
 
 class ProactiveSettingsTests(unittest.TestCase):

@@ -629,14 +629,29 @@
   });
 
   // ===== 主动消息轮询 =====
-  // 后端按“每天最多一条 + 安静时段不发 + 距上次对话足够久”决定是否到点
+  // 后端按“每天最多一条 + 安静时段不发 + 距上次对话足够久”决定是否到点；
+  // 主动消息也可能有 1–3 条短消息（换行分隔），后续气泡停顿 0.6–1.4 秒再弹出。
+  function showProactiveMessage(text) {
+    const parts = splitBubbleTexts(text);
+    const list = parts.length ? parts : [text];
+    let elapsed = 0;
+    list.forEach((part, index) => {
+      if (index === 0) {
+        addRow('bot', part);
+        return;
+      }
+      elapsed += Math.round(600 + Math.random() * 800);
+      setTimeout(() => addRow('bot', part), elapsed);
+    });
+  }
+
   async function pollProactive() {
     if (state.isSending) return;
     try {
       const res = await api('/api/proactive/' + encodeURIComponent(userId));
       const data = await res.json();
       if (data && data.message) {
-        addRow('bot', data.message);
+        showProactiveMessage(data.message);
       }
     } catch (error) {
       /* 轮询失败不打扰用户 */

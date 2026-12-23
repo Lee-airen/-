@@ -24,16 +24,16 @@
 - `ProactiveService.plan()`（`backend/proactive_service.py`）做确定性判断，不调模型；
 - 到点后 `ChatEngine.generate_proactive_message()`：
   - 用主系统提示词 + 摘要 + 最近历史 + 运行时时间 + 一条“主动开口”指令调用模型（`max_tokens=120`，不联网搜索）；
-  - 清理引号/多余换行，只取第一句；
-  - 空回复、含“作为AI/系统提示/记忆里”等禁用词、接口失败时使用兜底句（如“突然想起你之前提过的那件事，后来怎么样了？”）；
-  - 通过 `_commit_assistant_history()` **只追加一条 assistant 消息**到历史（没有对应用户消息），摘要/后续对话都能看到；
+  - 与聊天回复同一套多气泡规则：想分两句时直接换行，**每条单独一行、最多 3 条**；清理引号/空行/清单行（清单行并入上一条）、只取正文，总长 ≤120 字；
+  - 空回复、含“作为AI/系统提示/记忆里”等禁用词、接口失败时使用兜底句（早安/晚安兜底本身是两句：“早呀。\n今天也慢慢来，不用急。”）；
+  - 通过 `_commit_assistant_history()` **只追加一条 assistant 消息**到历史（多条短消息用换行连接，没有对应用户消息），摘要/后续对话都能看到；
 - 状态保存在 `data/proactive_state.json`：`last_sent_date`、`last_sent_ts`、`followed_up`（已跟进的记忆 id，最多 50 条）；生成失败/空消息不标记已发送。
 
 ## 三、怎么送到界面
 
-- 后端：`GET /api/proactive/{user_id}` → `{"message": str|null, "reason": "daily"|"followup"|null, "emotion": {...}}`；与其它 `/api/*` 一样受手机口令中间件保护（本机回环豁免）。
-- 桌面端：`preload.js` 暴露 `window.api.pollProactive(userId)` → 主进程 `proactive:poll` → 后端；`app.js` 在初始化后每 60 秒轮询一次，窗口重新可见时也问一次；有消息就作为小星的新气泡展示（带时间），并同步心情；轮询失败静默忽略。
-- 手机页（`backend/mobile.html`）：同样每 60 秒轮询 `/api/proactive/{user_id}`，有消息直接追加为小星气泡。
+- 后端：`GET /api/proactive/{user_id}` → `{"message": str|null, "reason": "daily"|"followup"|null, "emotion": {...}}`；`message` 可能包含换行（1–3 条短消息）；与其它 `/api/*` 一样受手机口令中间件保护（本机回环豁免）。
+- 桌面端：`preload.js` 暴露 `window.api.pollProactive(userId)` → 主进程 `proactive:poll` → 后端；`app.js` 在初始化后每 60 秒轮询一次，窗口重新可见时也问一次；`addBotMessageWithPauses()` 把多行消息拆成多个小星气泡，后续气泡停顿 0.6–1.4 秒再弹出（“减少动效”时一次性全部显示）；有消息就更新心情；轮询失败静默忽略。
+- 手机页（`backend/mobile.html`）：同样每 60 秒轮询 `/api/proactive/{user_id}`，`showProactiveMessage()` 按行拆成小星气泡并停顿 0.6–1.4 秒依次弹出。
 - 只有应用/手机页面开着时才会收到（轮询触发，不做系统级推送、不常驻后台）。
 
 ## 四、设置
