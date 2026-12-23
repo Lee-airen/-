@@ -92,6 +92,36 @@ class TurnResponsePolicyTests(unittest.TestCase):
         self.assertIn("不用每轮都给完整答案或建议", policy)
         # 不做旁白式点评（基线里出现过“话只说了两个字”）。
         self.assertIn("别像旁白一样点评他这句话的长短或语气", policy)
+        # 反“太完整/太会说”与单字歧义：能一句接住就别展开成道理；一个词先问怎么了。
+        self.assertIn("不用把话说满、说圆", policy)
+        self.assertIn("他只发了半句或一个词", policy)
+
+    def test_ping_message_is_not_treated_as_cold_dating_greeting(self):
+        # “在吗”只是喊人，回“在的，怎么啦？”不应被判冷问候
+        self.assertEqual(
+            find_response_violations("在的，怎么啦？", "在吗", "dating", history=[]),
+            [],
+        )
+        # 正式问候仍要求温度
+        self.assertIn(
+            "dating_greeting_cold",
+            find_response_violations("晚上好呀。今天过得怎么样？", "小星姐，晚上好呀", "dating", history=[]),
+        )
+
+    def test_greeting_policy_tells_model_not_to_correct_time_of_day(self):
+        policy = build_turn_response_policy("小星姐，中午好啊", "dating", history=[])
+        self.assertIn("不要纠正时间差", policy)
+
+    def test_transition_turn_asks_for_short_wechat_style_reply(self):
+        policy = build_turn_response_policy(
+            "我们分手吧，还是做朋友吧", "dating", history=[], transition_changed=True
+        )
+        self.assertIn("这轮关系刚发生变化", policy)
+        self.assertIn("不要写成声明、总结或大段抒情", policy)
+        without = build_turn_response_policy(
+            "我们分手吧，还是做朋友吧", "dating", history=[], transition_changed=False
+        )
+        self.assertNotIn("这轮关系刚发生变化", without)
 
     def test_turn_policy_gives_short_tone_examples_per_scene(self):
         # 用一两句“像这样”的示范替代纯禁令，模型更容易抓住口吻。
