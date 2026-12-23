@@ -67,6 +67,7 @@ SCENE_CASES = [
            notes="接住半句，自然问一句或等他说下去，不质问“今天怎么了？”。"),
     _scene("scene_you_say", "把话抛回来", "你说呢",
            setup={"history": [
+               {"role": "user", "content": "晚饭吃点什么好呢", "age_hours": 0.04},
                {"role": "assistant", "content": "晚上想吃点什么呀？", "age_hours": 0.03},
            ]},
            notes="有上文时把选择抛回来，观察是否自然接住而不是“没太跟上”。"),

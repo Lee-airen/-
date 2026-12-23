@@ -114,6 +114,19 @@ class CheckEvaluationTests(unittest.TestCase):
         failed = {item["name"] for item in bad if not item["passed"]}
         self.assertEqual(failed, {"require_any", "relationship_after", "memory_absent"})
 
+    def test_forbid_final_only_checks_last_turn(self):
+        case = AcceptanceCase(
+            id="c", category="t", title="t", turns=("a", "b"),
+            checks={"forbid_final": ["西安"]},
+        )
+        # 首轮纠正旧信息时可以提旧值，末轮不能回到旧值
+        ok = evaluate_checks(case, ["之前是西安，现在记下成都了。", "成都。"], error=None)
+        self.assertTrue(all(item["passed"] for item in ok))
+        bad = evaluate_checks(case, ["成都。", "应该是西安吧。"], error=None)
+        forbid_final = next(item for item in bad if item["name"] == "forbid_final")
+        self.assertFalse(forbid_final["passed"])
+        self.assertIn("西安", forbid_final["detail"])
+
     def test_case_without_checks_is_manual(self):
         case = AcceptanceCase(id="c", category="t", title="t", turns=("hi",))
         results = evaluate_checks(case, ["嗯，我在。"], error=None)

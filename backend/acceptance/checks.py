@@ -36,6 +36,17 @@ def evaluate_checks(
         "detail": ("命中禁用词：" + "、".join(hits)) if hits else "",
     })
 
+    # 只检查最后一轮：用于“旧信息可在纠正过程中被提到，但最终答复不能回到旧值”的场景
+    forbid_final = list(case.checks.get("forbid_final", []))
+    if forbid_final:
+        final_reply = (replies or [""])[-1] or ""
+        hits = [word for word in dict.fromkeys(forbid_final) if word and word in final_reply]
+        results.append({
+            "name": "forbid_final",
+            "passed": not hits,
+            "detail": ("末轮命中禁用词：" + "、".join(hits)) if hits else "",
+        })
+
     require_any = list(case.checks.get("require_any", []))
     if require_any:
         matched = [word for word in require_any if word in combined]
