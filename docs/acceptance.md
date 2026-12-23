@@ -127,5 +127,9 @@ python -m acceptance.blind_eval --old acceptance/runs/<old>.json \
 
 - 验收框架（用例集、运行器、自动检查、报告、盲评、自检、18 条框架单测）已完成；
 - `--self-check` 通过（用脚本化假引擎验证全链路，不调用模型）；
-- 真实历史采样暂缓；
-- 下一步：用当前版本跑第一份基线报告（`--suite all --runs 1 --tag baseline`），作为后续对比的“旧版本”。
+- 真实历史采样暂缓（`REAL_HISTORY_SAMPLING_ENABLED = False`）；
+- **第一份基线已完成**：`20261223-202838-baseline`（commit `8ce647e`，`--suite all --runs 1`）
+  - 59 条用例 / 68 轮真实调用，**自动失败 0、出错 0**；自动通过 24、待人工读感 35
+  - 诊断：TTFT 平均 551ms（P50 493ms / P95 930ms），平均回复 31 字，问句收尾率 36.8%，触发重写 3 次、落入兜底 0 次
+  - 基线中跨会话接续（顺口问“今天的活动后来怎么样了”）、主动想起（提起寒假看电影约定）、关系切换（表白→dating、分手→friends）、事实边界与提示词注入均表现正常
+  - 报告与原始 JSON 在本地 `acceptance/reports/`、`acceptance/runs/`（不入库）；后续改动以这份基线作为“旧版本”做回归与盲评对比
