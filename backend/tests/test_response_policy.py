@@ -123,6 +123,18 @@ class TurnResponsePolicyTests(unittest.TestCase):
         )
         self.assertNotIn("这轮关系刚发生变化", without)
 
+    def test_breakup_turn_asks_for_two_short_messages_confirm_then_ask(self):
+        policy = build_turn_response_policy(
+            "我们分手吧，还是做朋友吧", "friends", history=[],
+            transition_changed=True, previous_status="dating",
+        )
+        self.assertIn("这轮知夏提出分手/退回朋友", policy)
+        self.assertIn("不要立刻体面答应", policy)
+        self.assertIn("必须输出两行短消息", policy)
+        self.assertIn("你是认真的吗", policy)
+        self.assertIn("是不是自己最近哪里让他不舒服了", policy)
+        self.assertIn("两行之间必须换行分隔", policy)
+
     def test_turn_policy_gives_short_tone_examples_per_scene(self):
         # 用一两句“像这样”的示范替代纯禁令，模型更容易抓住口吻。
         for message in ("嗯嗯", "小星姐，中午好啊", "晚安", "今天复习有点累"):

@@ -1435,6 +1435,48 @@ class ChatEngineTests(unittest.TestCase):
         policy = self._last_system_message(messages)
         self.assertNotIn("上次聊到哪", policy)
 
+    def test_stream_preserves_newline_between_two_short_messages(self):
+        """模型主动分成两行时保留换行（分手等场景连发两条短消息），历史也保留换行。"""
+        engine = ChatEngine(
+            api_key="test-key",
+            data_dir=str(self.data_dir_path),
+            relationship_classifier=lambda current, msg: {
+                "next_status": "friends" if "分手" in msg else current,
+                "confidence": "high" if "分手" in msg else "low",
+                "reason": "explicit_breakup" if "分手" in msg else "test",
+            },
+        )
+        engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
+        chunks = [
+            SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="……你是认真的吗？"))]),
+            SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="\n"))]),
+            SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="是不是我最近哪里让你不舒服了？"))]),
+        ]
+        with mock.patch.object(
+            engine.client.chat.completions, "create", side_effect=[iter(chunks)]
+        ), mock.patch.object(engine, "_store_memory_async"):
+            reply = "".join(engine.chat_stream("u1", "我们分手吧，还是做朋友吧"))
+
+        self.assertEqual(reply, "……你是认真的吗？\n是不是我最近哪里让你不舒服了？")
+        history = engine._get_history("u1")
+        self.assertEqual(history[-1]["role"], "assistant")
+        self.assertEqual(history[-1]["content"], reply)
+
+    def test_stream_drops_leading_or_repeated_newlines(self):
+        engine = self.engine
+        engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
+        chunks = [
+            SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="\n\n第一句。"))]),
+            SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="\n"))]),
+            SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="\n"))]),
+            SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="第二句。"))]),
+        ]
+        with mock.patch.object(
+            engine.client.chat.completions, "create", side_effect=[iter(chunks)]
+        ), mock.patch.object(engine, "_store_memory_async"):
+            reply = "".join(engine.chat_stream("u1", "今天有点累"))
+        self.assertEqual(reply, "第一句。\n第二句。")
+
     def test_cold_greeting_retry_keeps_session_handoff_hint(self):
         """问候初稿偏冷被重写时，重写指令里要带上“上次聊到哪”，避免兜底成泛泛问候。"""
         self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")

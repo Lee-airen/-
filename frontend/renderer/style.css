@@ -889,6 +889,7 @@ a {
   color: var(--text-primary);
   font-size: 15px;
   line-height: 1.6;
+  white-space: pre-wrap;
   word-wrap: break-word;
   overflow-wrap: anywhere;
   user-select: text;

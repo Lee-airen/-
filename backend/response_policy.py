@@ -131,6 +131,7 @@ def build_turn_response_policy(
     boundary_cooldown: bool = False,
     recall_hint: Optional[str] = None,
     handoff_hint: Optional[str] = None,
+    previous_status: Optional[str] = None,
 ) -> Optional[str]:
     """生成本轮附加在系统消息末尾的表达策略；冷却中只保留事实边界。"""
     if not (user_message or "").strip():
@@ -176,10 +177,18 @@ def build_turn_response_policy(
 
     # 关系刚发生变化（表白确认 / 分手退回朋友）：用短句接住，别写成声明或长文。
     if transition_changed and not boundary_cooldown and not low_energy and not farewell:
-        lines.append(
-            "- 这轮关系刚发生变化（确认关系或分手/退回朋友）：用简短、真实的一两句话接住，像微信聊天，"
-            "不要写成声明、总结或大段抒情；可以留一点没说完的情绪，不用把话说得滴水不漏。"
-        )
+        if status == "friends" and previous_status in ("dating", "secret_crush"):
+            lines.append(
+                "- 这轮知夏提出分手/退回朋友：不要立刻体面答应或用公事口吻（如“我知道了”“按你说的来”）。"
+                "必须输出两行短消息，像微信里连着发的两条：第一行只愣住确认（如“……你是认真的吗？”），"
+                "第二行只轻轻问是不是自己最近哪里让他不舒服了（如“是不是我最近哪里让你不舒服了？”）；"
+                "两行之间必须换行分隔，不要合并成一句，不要写第三行，也不要写成声明或大段抒情。"
+            )
+        else:
+            lines.append(
+                "- 这轮关系刚发生变化（确认关系等）：用简短、真实的一两句话接住，像微信聊天，"
+                "不要写成声明、总结或大段抒情；可以留一点没说完的情绪，不用把话说得滴水不漏。"
+            )
 
     # 轻提醒：连续几条回复都以问句收尾时，本轮换一种收束方式；不是硬规则，也不触发重写。
     if (

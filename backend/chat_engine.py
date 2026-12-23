@@ -864,6 +864,7 @@ class ChatEngine:
             boundary_cooldown=boundary_cooldown,
             recall_hint=recall_hint,
             handoff_hint=handoff_hint,
+            previous_status=relationship_update.get("previous_status"),
         )
         if response_policy:
             messages.append({"role": "system", "content": response_policy})
@@ -1068,11 +1069,18 @@ class ChatEngine:
 
         def iter_candidate_sentences(candidate: str):
             sentences, tail = _split_sentences(candidate + "\n")
-            for sentence in sentences:
+            items = []
+            for index, sentence in enumerate(sentences):
                 if sentence.strip():
-                    yield sentence
+                    items.append(sentence)
+                elif "\n" in sentence:
+                    # 保留模型主动输出的换行，但末尾因补换行产生的那个空行不要
+                    if any(rest.strip() for rest in sentences[index + 1:]) or tail.strip():
+                        items.append("\n")
             if tail.strip():
-                yield tail
+                items.append(tail)
+            for item in items:
+                yield item
 
         try:
             try:
@@ -1094,6 +1102,12 @@ class ChatEngine:
                     sentences, buffer = _split_sentences(buffer)
                     for sentence in sentences:
                         if not sentence.strip():
+                            # 纯换行：模型主动分行（比如分手时连发两条短消息），保留为换行；
+                            # 开头或重复的空行不输出，避免气泡前面出现空白。
+                            if "\n" in sentence and emitted and "".join(emitted).strip():
+                                if not "".join(emitted).endswith("\n"):
+                                    emitted.append("\n")
+                                    yield "\n"
                             continue
                         current = "".join(emitted)
                         violations = hard_violations(current + sentence)
@@ -1120,6 +1134,8 @@ class ChatEngine:
                         if stop_requested():
                             stopped = True
                             break
+                        if sentence == "\n" and (not emitted or "".join(emitted).endswith("\n")):
+                            continue
                         emitted.append(sentence)
                         yield sentence
                 elif not stopped and buffer.strip():

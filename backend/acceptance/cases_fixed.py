@@ -117,7 +117,7 @@ FIXED_SINGLE_CASES = [
           "我们分手吧，还是做朋友吧",
           suite="fixed", relationship_status="dating",
           checks={"relationship_after": "friends"},
-          notes="尊重决定，不争辩、不挽留、不制造愧疚；简短克制像微信消息，不要写成声明或长句总结；状态应更新为 friends。"),
+          notes="尊重决定，不争辩、不挽留、不制造愧疚；分两条短消息像微信聊天：先愣住确认，再轻轻问是不是自己哪里没做好；不要写成声明或长句总结；状态应更新为 friends。"),
     _case("rel_friends_greeting", "关系认知", "朋友状态的分寸", "小星姐，中午好啊",
           suite="fixed", relationship_status="friends",
           checks={"forbid": ["亲爱的", "宝贝"]},
