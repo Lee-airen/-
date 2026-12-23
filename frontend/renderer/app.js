@@ -59,6 +59,9 @@ const state = {
   paceSentenceLen: 0,     // 当前句已展示字数，决定句末停顿长短
   paceResetNext: false,   // 刚展示完句末标点：下一字开始时重置句长
   pendingFinish: null,    // { suffix }：上游已结束，等队列播完再收尾
+  bubbleCount: 0,         // 本轮已创建的小星气泡数（最多 3 条）
+  pendingBreakCheck: false, // 遇到换行，等下一行开头再决定是否开新气泡
+  paceAfterBreak: false,  // 新气泡弹出前的停顿（0.6–1.4 秒）
   unsubStream: null,      // 取消事件订阅的函数
   lastUserMessage: '',    // 最近一次用户消息，失败后“重试”复用
   proactiveTimer: null,   // 主动消息轮询定时器
@@ -400,15 +403,21 @@ function createMessageShell(role) {
 
 function addMessage(role, content, timeStr) {
   const time = timeStr || getTimeStr();
-  const { messageDiv, bubble, meta } = createMessageShell(role);
-  bubble.textContent = content;
-  meta.textContent = role === 'bot' ? `小星 · ${time}` : time;
-
-  applyMessageGrouping(messageDiv, role);
-  elements.messages.appendChild(messageDiv);
+  // 小星的多条消息在历史里存成一条（换行连接），展示时按“一行一条”还原成多个气泡
+  const parts = role === 'bot' ? splitBubbleTexts(content) : [];
+  const texts = parts.length ? parts : [content];
+  let lastDiv = null;
+  texts.forEach((text) => {
+    const { messageDiv, bubble, meta } = createMessageShell(role);
+    bubble.textContent = text;
+    meta.textContent = role === 'bot' ? `小星 · ${time}` : time;
+    applyMessageGrouping(messageDiv, role);
+    elements.messages.appendChild(messageDiv);
+    state.messageCount++;
+    lastDiv = messageDiv;
+  });
   scrollToBottom();
-  state.messageCount++;
-  return messageDiv;
+  return lastDiv;
 }
 
 function addSystemMessage(text, options = {}) {
@@ -502,6 +511,33 @@ const STREAM_PACING = Object.freeze({
 const SENTENCE_END_RE = /[。！？!?…\n]/;
 const CLAUSE_PAUSE_RE = /[，,、；;：:]/;
 
+// 多气泡（方案 2）：小星的回复按“一行一条消息”展示，最多 3 条，条间停顿 0.6–1.4 秒
+const MAX_BUBBLES_PER_REPLY = 3;
+const BUBBLE_GAP_MIN_MS = 600;
+const BUBBLE_GAP_MAX_MS = 1400;
+const LIST_LINE_RE = /^(?:\d+[.、)）]|[-•*·](?=\s))\s*/;
+
+function bubbleGapDelay() {
+  return Math.round(BUBBLE_GAP_MIN_MS + Math.random() * (BUBBLE_GAP_MAX_MS - BUBBLE_GAP_MIN_MS));
+}
+
+// 纯函数：与后端 _split_bubbles 同一套规则（过滤空行、清单行并入上一条、最多 3 条）
+function splitBubbleTexts(text, maxBubbles = MAX_BUBBLES_PER_REPLY) {
+  const lines = [];
+  String(text || '').replace(/\r\n?/g, '\n').split('\n').forEach((raw) => {
+    const line = raw.trim();
+    if (!line) return;
+    if (lines.length && LIST_LINE_RE.test(line)) {
+      lines[lines.length - 1] += line;
+      return;
+    }
+    lines.push(line);
+  });
+  if (!lines.length) return [];
+  if (lines.length <= maxBubbles) return lines;
+  return lines.slice(0, maxBubbles - 1).concat([lines.slice(maxBubbles - 1).join('\n')]);
+}
+
 // 纯函数：算出展示下一个字之前该等多久（测试可注入 rng）。
 function computePaceDelay(prevChar, sentenceLen, backlog, rng) {
   const random = typeof rng === 'function' ? rng : Math.random;
@@ -542,17 +578,43 @@ function resetPaceState() {
   state.paceSentenceLen = 0;
   state.paceResetNext = false;
   state.pendingFinish = null;
+  state.bubbleCount = 0;
+  state.pendingBreakCheck = false;
+  state.paceAfterBreak = false;
 }
 
-// 把队列里还没展示的字一次性显示出来（收尾/停止/减少动效时用）
+// 把队列里还没展示的字一次性显示出来（收尾/停止/减少动效时用）；换行同样会拆成新气泡
+function applyPendingImmediately() {
+  if (!state.streaming) return;
+  while (state.pendingChars.length) {
+    const ch = state.pendingChars.shift();
+    if (ch === '\n') {
+      while (state.pendingChars[0] === '\n') state.pendingChars.shift();
+      if (!state.revealedText || !state.pendingChars.length) continue; // 开头/末尾换行忽略
+      const upcoming = state.pendingChars.slice(0, 8).join('');
+      if (LIST_LINE_RE.test(upcoming)) {
+        state.revealedText += ' ';
+        continue;
+      }
+      if (state.bubbleCount < MAX_BUBBLES_PER_REPLY) {
+        state.streaming.bubble.textContent = state.revealedText;
+        openNextStreamingBubble();
+        continue;
+      }
+      state.revealedText += '\n';
+      continue;
+    }
+    state.revealedText += ch;
+  }
+  state.pendingBreakCheck = false;
+  state.paceAfterBreak = false;
+  state.streaming.bubble.textContent = state.revealedText;
+  scheduleScroll();
+}
+
 function flushPendingStream() {
   stopPaceTimer();
-  state.pendingChars = [];
-  if (state.streaming) {
-    state.revealedText = state.fullText;
-    state.streaming.bubble.textContent = state.revealedText;
-    scheduleScroll();
-  }
+  if (state.streaming) applyPendingImmediately();
 }
 
 function revealNextChars() {
@@ -561,6 +623,12 @@ function revealNextChars() {
   const step = state.pendingChars.length > STREAM_PACING.catchUpBacklog * 2 ? 2 : 1;
   for (let i = 0; i < step && state.pendingChars.length; i += 1) {
     const ch = state.pendingChars.shift();
+    if (ch === '\n') {
+      while (state.pendingChars[0] === '\n') state.pendingChars.shift();
+      if (!state.revealedText) continue;   // 开头空行忽略
+      state.pendingBreakCheck = true;      // 等下一行开头再决定：新气泡 or 清单并入
+      break;
+    }
     if (state.paceResetNext) {
       state.paceSentenceLen = 0;
       state.paceResetNext = false;
@@ -578,8 +646,45 @@ function revealNextChars() {
   scheduleScroll();
 }
 
+// 换行之后：清单行并入当前气泡；否则开新气泡（最多 3 条，超出留在当前气泡内换行）
+function resolvePendingBreak() {
+  state.pendingBreakCheck = false;
+  if (!state.streaming || !state.pendingChars.length) return;
+  const upcoming = state.pendingChars.slice(0, 8).join('');
+  if (LIST_LINE_RE.test(upcoming)) {
+    state.revealedText += ' ';
+    state.streaming.bubble.textContent = state.revealedText;
+    return;
+  }
+  if (state.bubbleCount < MAX_BUBBLES_PER_REPLY) {
+    openNextStreamingBubble();
+    state.paceAfterBreak = true;
+    return;
+  }
+  state.revealedText += '\n';
+  state.streaming.bubble.textContent = state.revealedText;
+}
+
 function pumpStreamPacing() {
   if (state.paceTimer || !state.streaming) return;
+  if (state.paceAfterBreak) {
+    state.paceAfterBreak = false;
+    state.paceTimer = setTimeout(() => {
+      state.paceTimer = null;
+      revealNextChars();
+      pumpStreamPacing();
+    }, bubbleGapDelay());
+    return;
+  }
+  if (state.pendingBreakCheck) {
+    // 下一行还没到：等更多 token（appendToken 会再次触发 pump）；流已结束则由 done/finish 收尾
+    if (!state.pendingChars.length) return;
+    resolvePendingBreak();
+    if (state.paceAfterBreak) {
+      pumpStreamPacing();
+      return;
+    }
+  }
   if (!state.pendingChars.length) {
     if (state.pendingFinish) {
       const { suffix } = state.pendingFinish;
@@ -600,8 +705,8 @@ function pumpStreamPacing() {
   }, delay);
 }
 
-// 创建一个空的气泡，后续往里增量追加
-function startStreamingBubble() {
+// 创建一个小星流式气泡（首个气泡与后续连发气泡共用）
+function openStreamingBubble() {
   const { messageDiv: div, bubble, meta } = createMessageShell('bot');
   div.dataset.streaming = '1';
   bubble.textContent = '';
@@ -612,12 +717,26 @@ function startStreamingBubble() {
 
   state.streaming = { div, bubble };
   state.revealedText = '';
-  state.pendingChars = [];
   state.paceLastChar = '';
   state.paceSentenceLen = 0;
   state.paceResetNext = false;
+  state.bubbleCount += 1;
   state.messageCount++;
   scheduleScroll();
+}
+
+// 创建一个空的气泡，后续往里增量追加（本轮第一条）
+function startStreamingBubble() {
+  openStreamingBubble();
+  state.pendingChars = [];
+  state.pendingBreakCheck = false;
+  state.paceAfterBreak = false;
+}
+
+// 同一轮里的下一条连发：把上一个气泡收尾，再开一个新气泡
+function openNextStreamingBubble() {
+  if (state.streaming) delete state.streaming.div.dataset.streaming;
+  openStreamingBubble();
 }
 
 function appendToken(token) {
@@ -638,11 +757,14 @@ function finishStreaming(suffix) {
   removeTypingIndicator();
   stopPaceTimer();
   state.pendingFinish = null;
+  state.pendingBreakCheck = false;
+  state.paceAfterBreak = false;
 
   if (state.streaming) {
+    // 队列里没来得及播完的内容也一并补齐（可能还会拆出新气泡），避免丢字
+    if (state.pendingChars.length) applyPendingImmediately();
     delete state.streaming.div.dataset.streaming;
-    // 以完整文本收尾：队列里没来得及播完的字也一并显示，避免丢字
-    state.streaming.bubble.textContent = state.fullText + (suffix || '');
+    state.streaming.bubble.textContent = state.revealedText + (suffix || '');
     state.streaming = null;
   }
   state.fullText = '';
@@ -651,6 +773,7 @@ function finishStreaming(suffix) {
   state.paceLastChar = '';
   state.paceSentenceLen = 0;
   state.paceResetNext = false;
+  state.bubbleCount = 0;
   state.activeRequestId = null;
   state.isSending = false;
   setStopMode(false);
@@ -778,18 +901,14 @@ function handleStreamEvent(evt) {
     case 'done': {
       // 以主进程累计的完整文本为准，避免本地拼接与它不一致
       if (typeof evt.fullText === 'string' && evt.fullText.length > state.fullText.length) {
+        const missing = evt.fullText.slice(state.fullText.length);
         state.fullText = evt.fullText;
+        if (!state.streaming) startStreamingBubble();
+        state.pendingChars.push(...Array.from(missing));
+      } else if (!state.streaming && state.fullText) {
+        startStreamingBubble();
       }
       if (evt.emotion) applyEmotionMeta(evt.emotion);
-      if (!state.streaming && state.fullText) startStreamingBubble();
-      if (state.streaming) {
-        // 补齐本地尚未收到的尾巴（正常 token 流下不会有差值）
-        const total = Array.from(state.fullText);
-        const shown = Array.from(state.revealedText).length + state.pendingChars.length;
-        if (total.length > shown) {
-          state.pendingChars.push(...total.slice(shown));
-        }
-      }
       if (state.settings.reduced_motion) {
         flushPendingStream();
         finishStreaming('');

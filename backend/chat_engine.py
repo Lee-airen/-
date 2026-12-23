@@ -71,6 +71,37 @@ _SOFT_BREAK_RE = re.compile(r"[，,；;、]")
 _SENTENCE_SOFT_LIMIT = 80
 
 
+_LIST_LINE_RE = re.compile(r"^(?:\d+[.、)）]|[-•*·](?=\s))\s*")
+
+
+def _split_bubbles(text: str, max_bubbles: int = 3) -> list:
+    """
+    把回复按“一行一条消息”切成气泡文本（方案 2：换行即下一条）：
+    - 过滤空行与首尾空白；
+    - 行首是 1. / 1、 / - / • 的清单行并入上一条，避免一条条刷屏；
+    - 最多 3 条，超出的行合并进最后一条（保留换行）。
+    """
+    lines = []
+    for raw in str(text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        line = raw.strip()
+        if not line:
+            continue
+        if lines and _LIST_LINE_RE.match(line):
+            lines[-1] = lines[-1] + line
+            continue
+        lines.append(line)
+    if not lines:
+        return []
+    if len(lines) <= max_bubbles:
+        return lines
+    return lines[: max_bubbles - 1] + ["\n".join(lines[max_bubbles - 1:])]
+
+
+def _normalize_bubbles_text(text: str, max_bubbles: int = 3) -> str:
+    """气泡文本的规范形态：多条之间用换行连接（历史仍存一条 assistant 消息）。"""
+    return "\n".join(_split_bubbles(text, max_bubbles))
+
+
 def _split_sentences(buffer: str):
     """从流式缓冲中切出完整句子，返回 (句子列表, 剩余尾巴)。
 
@@ -984,6 +1015,7 @@ class ChatEngine:
                     )
 
             # 记录对话历史（短期，已落盘）
+            reply = _normalize_bubbles_text(reply) or _FALLBACK_REPLY
             self._commit_history(user_id, user_message, reply)
 
             # 结构化事实先同步落盘，避免回复后立即退出时丢记忆
@@ -1168,7 +1200,8 @@ class ChatEngine:
             self._turn_diag[user_id] = diag
             if not failed_empty:
                 # 正常结束、部分输出或用户停止：把实际说出口的内容成对落盘。
-                final_text = "".join(emitted)
+                # 多气泡按“一行一条”规范成一条 assistant 消息（换行连接），兼容上下文格式。
+                final_text = _normalize_bubbles_text("".join(emitted))
                 self._commit_history(user_id, user_message, final_text)
                 self._store_memory_sync(user_id, user_message, final_text)
                 self._store_memory_async(user_id, user_message, final_text)

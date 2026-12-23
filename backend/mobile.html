@@ -201,6 +201,9 @@
     currentBubble: null,
     pendingChars: [],
     paceTimer: null,
+    bubbleCount: 0,
+    pendingBreakCheck: false,
+    paceAfterBreak: false,
     revealed: '',
   };
 
@@ -258,6 +261,9 @@
   }
 
   // ===== 轻量打字节奏（与桌面端一致的“像真人”节奏） =====
+  const MAX_BUBBLES_PER_REPLY = 3;
+  const LIST_LINE_RE = /^(?:\d+[.、)）]|[-•*·](?=\s))\s*/;
+
   function stopPace() {
     if (state.paceTimer) {
       clearTimeout(state.paceTimer);
@@ -270,6 +276,9 @@
     state.currentBubble = null;
     state.pendingChars = [];
     state.revealed = '';
+    state.bubbleCount = 0;
+    state.pendingBreakCheck = false;
+    state.paceAfterBreak = false;
   }
 
   function ensureBubble() {
@@ -278,33 +287,111 @@
     state.currentBubble = addRow('bot', '').bubble;
     state.revealed = '';
     state.pendingChars = [];
+    state.bubbleCount = (state.bubbleCount || 0) + 1;
     return state.currentBubble;
+  }
+
+  // 同一轮连发的下一条：收尾当前气泡，再开一个新的
+  function openNextBubble() {
+    removeTyping();
+    state.currentBubble = addRow('bot', '').bubble;
+    state.revealed = '';
+    state.bubbleCount = (state.bubbleCount || 0) + 1;
+    return state.currentBubble;
+  }
+
+  // 历史里一条 assistant 消息可能包含多行（连发），展示时按“一行一条”还原成气泡
+  function splitBubbleTexts(text) {
+    const lines = [];
+    String(text || '').replace(/\r\n?/g, '\n').split('\n').forEach((raw) => {
+      const line = raw.trim();
+      if (!line) return;
+      if (lines.length && LIST_LINE_RE.test(line)) {
+        lines[lines.length - 1] += line;
+        return;
+      }
+      lines.push(line);
+    });
+    if (!lines.length) return [];
+    if (lines.length <= MAX_BUBBLES_PER_REPLY) return lines;
+    return lines.slice(0, MAX_BUBBLES_PER_REPLY - 1).concat([lines.slice(MAX_BUBBLES_PER_REPLY - 1).join('\n')]);
   }
 
   function flushBubble() {
     stopPace();
     if (!state.currentBubble) return;
-    if (state.pendingChars.length) {
-      state.revealed += state.pendingChars.join('');
-      state.pendingChars = [];
+    while (state.pendingChars.length) {
+      const ch = state.pendingChars.shift();
+      if (ch === '\n') {
+        while (state.pendingChars[0] === '\n') state.pendingChars.shift();
+        if (!state.revealed || !state.pendingChars.length) continue;
+        const upcoming = state.pendingChars.slice(0, 8).join('');
+        if (LIST_LINE_RE.test(upcoming)) { state.revealed += ' '; continue; }
+        if ((state.bubbleCount || 0) < MAX_BUBBLES_PER_REPLY) { state.currentBubble.textContent = state.revealed; openNextBubble(); continue; }
+        state.revealed += '\n';
+        continue;
+      }
+      state.revealed += ch;
     }
-    state.currentBubble.textContent = state.revealed;
+    state.pendingBreakCheck = false;
+    state.paceAfterBreak = false;
+    if (state.currentBubble) state.currentBubble.textContent = state.revealed;
     scrollToBottom();
+  }
+
+  function resolvePendingBreak() {
+    state.pendingBreakCheck = false;
+    if (!state.currentBubble || !state.pendingChars.length) return;
+    const upcoming = state.pendingChars.slice(0, 8).join('');
+    if (LIST_LINE_RE.test(upcoming)) {
+      state.revealed += ' ';
+      state.currentBubble.textContent = state.revealed;
+      return;
+    }
+    if ((state.bubbleCount || 0) < MAX_BUBBLES_PER_REPLY) {
+      openNextBubble();
+      state.paceAfterBreak = true;
+      return;
+    }
+    state.revealed += '\n';
+    state.currentBubble.textContent = state.revealed;
   }
 
   function revealStep() {
     if (!state.currentBubble) return;
     const step = state.pendingChars.length > 40 ? 2 : 1;
     for (let i = 0; i < step && state.pendingChars.length; i += 1) {
-      state.revealed += state.pendingChars.shift();
+      const ch = state.pendingChars.shift();
+      if (ch === '\n') {
+        while (state.pendingChars[0] === '\n') state.pendingChars.shift();
+        if (!state.revealed) continue;
+        state.pendingBreakCheck = true;
+        break;
+      }
+      state.revealed += ch;
     }
-    state.currentBubble.textContent = state.revealed;
+    if (state.currentBubble) state.currentBubble.textContent = state.revealed;
     scrollToBottom();
     pumpPace();
   }
 
   function pumpPace() {
-    if (state.paceTimer || !state.currentBubble || !state.pendingChars.length) return;
+    if (state.paceTimer || !state.currentBubble) return;
+    if (state.paceAfterBreak) {
+      state.paceAfterBreak = false;
+      state.paceTimer = setTimeout(() => {
+        state.paceTimer = null;
+        revealStep();
+        pumpPace();
+      }, Math.round(600 + Math.random() * 800));
+      return;
+    }
+    if (state.pendingBreakCheck) {
+      if (!state.pendingChars.length) return; // 等下一段 token 到达再判断
+      resolvePendingBreak();
+      if (state.paceAfterBreak) { pumpPace(); return; }
+    }
+    if (!state.pendingChars.length) return;
     const prev = state.revealed.slice(-1);
     const backlog = state.pendingChars.length;
     let delay = 26;
@@ -416,8 +503,11 @@
   function renderMessages(messages) {
     els.messages.innerHTML = '';
     for (const m of messages) {
-      if (m.role === 'user' || m.role === 'assistant') {
-        addRow(m.role === 'user' ? 'user' : 'bot', m.content || '');
+      if (m.role === 'user') {
+        addRow('user', m.content || '');
+      } else if (m.role === 'assistant') {
+        const parts = splitBubbleTexts(m.content || '');
+        (parts.length ? parts : ['']).forEach((text) => addRow('bot', text));
       }
     }
   }

@@ -233,6 +233,75 @@ test('流式失败显示友好提示，点重试复用上一条用户消息且�
   assert.equal(doc.querySelector('#messages .stream-error'), null);
 });
 
+test('多气泡：换行即下一条，最多 3 条，清单行并入同一条，空行忽略', () => {
+  const dom = createApp();
+  const { window } = dom;
+  const parts = (text) => Array.from(window.splitBubbleTexts(text));
+  assert.deepEqual(parts('你好呀。'), ['你好呀。']);
+  assert.deepEqual(
+    parts('\n……你是认真的吗？\n\n是不是我最近哪里让你不舒服了？\n'),
+    ['……你是认真的吗？', '是不是我最近哪里让你不舒服了？']
+  );
+  assert.deepEqual(
+    parts('你可以试试这样：\n1. 先放一放\n2. 再想想'),
+    ['你可以试试这样：1. 先放一放2. 再想想']
+  );
+  assert.deepEqual(parts('一\n二\n三\n四'), ['一', '二', '三\n四']);
+  const gap = window.bubbleGapDelay();
+  assert.ok(gap >= 600 && gap <= 1400, '气泡间停顿应在 0.6–1.4 秒');
+});
+
+test('多气泡：小星连发两条时渲染为两个独立气泡（历史回填同样拆分）', () => {
+  const dom = createApp();
+  const { window } = dom;
+  const doc = window.document;
+  window.addMessage('bot', '……你是认真的吗？\n是不是我最近哪里让你不舒服了？', '23:58');
+  const bots = doc.querySelectorAll('#messages .message.bot');
+  assert.equal(bots.length, 2);
+  assert.equal(bots[0].querySelector('.bubble').textContent, '……你是认真的吗？');
+  assert.equal(bots[1].querySelector('.bubble').textContent, '是不是我最近哪里让你不舒服了？');
+  assert.ok(bots[1].classList.contains('group-continued'), '连续两条小星消息应保持同组样式');
+});
+
+test('多气泡：流式遇到换行拆成新气泡，最多 3 条，超过的留在最后一条内换行', () => {
+  const dom = createApp();
+  const { window } = dom;
+  const doc = window.document;
+  window.startStreamingBubble();
+  window.appendToken('……你是认真的吗？\n是不是我最近哪里让你不舒服了？');
+  window.flushPendingStream();
+  window.finishStreaming('');
+  let bots = doc.querySelectorAll('#messages .message.bot');
+  assert.equal(bots.length, 2);
+  assert.equal(bots[0].querySelector('.bubble').textContent, '……你是认真的吗？');
+  assert.equal(bots[1].querySelector('.bubble').textContent, '是不是我最近哪里让你不舒服了？');
+  assert.equal(doc.querySelectorAll('[data-streaming="1"]').length, 0);
+
+  // 超过 3 条：第四条并入第三条气泡内换行
+  window.startStreamingBubble();
+  window.appendToken('一\n二\n三\n四');
+  window.flushPendingStream();
+  window.finishStreaming('');
+  bots = doc.querySelectorAll('#messages .message.bot');
+  assert.equal(bots.length, 5);
+  assert.equal(bots[4].querySelector('.bubble').textContent, '三\n四');
+});
+
+test('多气泡：清单行不拆成气泡，减少动效时同样按换行拆分', () => {
+  const dom = createApp();
+  const { window } = dom;
+  const doc = window.document;
+  window.applySettings({ reduced_motion: true });
+  window.startStreamingBubble();
+  window.appendToken('你可以试试这样：\n1. 先放一放\n2. 再想想');
+  window.finishStreaming('');
+  const bots = doc.querySelectorAll('#messages .message.bot');
+  assert.equal(bots.length, 1);
+  const text = bots[0].querySelector('.bubble').textContent;
+  assert.ok(text.includes('1. 先放一放'));
+  assert.ok(text.includes('2. 再想想'));
+});
+
 test('轮询到主动消息时追加为小星气泡，没有消息时不打扰', async () => {
   const dom = createApp();
   const { window } = dom;

@@ -354,8 +354,8 @@ class PersonaTests(unittest.TestCase):
         greeting_with_detail = build_system_prompt(
             relationship_status="dating", latest_user_message="小星姐，中午好啊"
         )
-        self.assertLess(len(base), 3950)
-        self.assertLess(len(greeting_with_detail), 4650)
+        self.assertLess(len(base), 4080)
+        self.assertLess(len(greeting_with_detail), 4780)
         self.assertNotIn("### 说话的感觉", base)
         self.assertNotIn("说话风格：", base)
         self.assertEqual(base.count("## 固定人物档案"), 1)

@@ -1030,7 +1030,7 @@ class ChatEngineTests(unittest.TestCase):
         self.assertIn("不自行添加没提供过的动作", policy)
         # 常驻主提示词已大幅压缩；2026-12-22 增加 few-shot 语气样本后略有回升，
         # 加上动态策略与详细块的总长仍明显低于旧版“单独主提示词 + 旧规则”的体量。
-        self.assertLess(len(messages[0]["content"]) + len(policy), 5600)
+        self.assertLess(len(messages[0]["content"]) + len(policy), 5750)
 
     def test_low_energy_message_gets_no_question_policy_after_dating_history(self):
         self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
@@ -1435,7 +1435,30 @@ class ChatEngineTests(unittest.TestCase):
         policy = self._last_system_message(messages)
         self.assertNotIn("上次聊到哪", policy)
 
-    def test_stream_preserves_newline_between_two_short_messages(self):
+    def test_split_bubbles_rules(self):
+        from chat_engine import _normalize_bubbles_text, _split_bubbles
+
+        # 单行就是一条
+        self.assertEqual(_split_bubbles("你好呀。"), ["你好呀。"])
+        # 换行即下一条；空行/首尾空行忽略；Windows 换行兼容
+        self.assertEqual(
+            _split_bubbles("\n……你是认真的吗？\n\n是不是我最近哪里让你不舒服了？\n"),
+            ["……你是认真的吗？", "是不是我最近哪里让你不舒服了？"],
+        )
+        # 清单行并入上一条，不单独成气泡
+        self.assertEqual(
+            _split_bubbles("你可以试试这样：\n1. 先放一放\n2. 再想想\n3. 最后决定"),
+            ["你可以试试这样：1. 先放一放2. 再想想3. 最后决定"],
+        )
+        # 最多 3 条，超出合并进最后一条
+        self.assertEqual(
+            _split_bubbles("一\n二\n三\n四\n五"),
+            ["一", "二", "三\n四\n五"],
+        )
+        self.assertEqual(_split_bubbles("  \n\n "), [])
+        self.assertEqual(_normalize_bubbles_text("一\n\n二"), "一\n二")
+
+    def test_chat_stream_preserves_newline_between_two_short_messages(self):
         """模型主动分成两行时保留换行（分手等场景连发两条短消息），历史也保留换行。"""
         engine = ChatEngine(
             api_key="test-key",

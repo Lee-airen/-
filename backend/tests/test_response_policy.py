@@ -95,6 +95,12 @@ class TurnResponsePolicyTests(unittest.TestCase):
         # 反“太完整/太会说”与单字歧义：能一句接住就别展开成道理；一个词先问怎么了。
         self.assertIn("不用把话说满、说圆", policy)
         self.assertIn("他只发了半句或一个词", policy)
+        # 多气泡：想连发时直接换行、每条一行、最多 3 条
+        self.assertIn("想连发时直接换行，每条单独一行（最多 3 条）", policy)
+        self.assertIn("同一句话别跨行", policy)
+        # 低能量/道别轮不鼓励连发
+        self.assertNotIn("想连发时直接换行", build_turn_response_policy("嗯嗯", "dating", history=[]))
+        self.assertNotIn("想连发时直接换行", build_turn_response_policy("晚安", "dating", history=[]))
 
     def test_ping_message_is_not_treated_as_cold_dating_greeting(self):
         # “在吗”只是喊人，回“在的，怎么啦？”不应被判冷问候

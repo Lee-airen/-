@@ -175,6 +175,12 @@ def build_turn_response_policy(
             "像这样：他讲一件事，先顺着他的感受接一句，再带一点你自己的想法，不用每轮都总结或给建议。"
         )
 
+    # 多气泡：像微信一样，想连发时直接换行，每条单独一行（最多 3 条）
+    if not low_energy and not farewell:
+        lines.append(
+            "- 想连发时直接换行，每条单独一行（最多 3 条）；同一句话别跨行，别用换行分段，别列清单，引用用逗号连一行。"
+        )
+
     # 关系刚发生变化（表白确认 / 分手退回朋友）：用短句接住，别写成声明或长文。
     if transition_changed and not boundary_cooldown and not low_energy and not farewell:
         if status == "friends" and previous_status in ("dating", "secret_crush"):
