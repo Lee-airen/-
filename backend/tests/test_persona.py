@@ -354,8 +354,8 @@ class PersonaTests(unittest.TestCase):
         greeting_with_detail = build_system_prompt(
             relationship_status="dating", latest_user_message="小星姐，中午好啊"
         )
-        self.assertLess(len(base), 4950)
-        self.assertLess(len(greeting_with_detail), 5650)
+        self.assertLess(len(base), 5050)
+        self.assertLess(len(greeting_with_detail), 5750)
         self.assertNotIn("### 说话的感觉", base)
         self.assertNotIn("说话风格：", base)
         self.assertEqual(base.count("## 固定人物档案"), 1)
@@ -420,6 +420,31 @@ class PersonaTests(unittest.TestCase):
                 self.assertIsNone(_DURATION_OVERREACH_RE.search(section))
                 self.assertIsNone(_SCHEDULE_OVERREACH_RE.search(section))
                 self.assertIsNone(_SELF_ACTION_RE.search(section))
+
+    def test_tone_samples_are_online_chat_not_offline_actions(self):
+        """这是线上消息对话：样本里不写需要身体在场或出门的动作。"""
+        from tone_samples import (
+            CORE_SAMPLES,
+            DATING_SAMPLES,
+            CRUSH_SAMPLES,
+            FRIENDS_SAMPLES,
+            SAMPLE_GUIDE,
+        )
+        physical = ("过来", "凑近", "路上注意安全", "路上慢点", "看冰箱", "楼下", "闻着香", "坐我旁边", "递给你", "抱一下")
+        for group in (CORE_SAMPLES, DATING_SAMPLES, CRUSH_SAMPLES, FRIENDS_SAMPLES):
+            for user_line, reply in group:
+                for word in physical:
+                    self.assertNotIn(word, reply, f"样本回复含线下动作“{word}”：{reply}")
+        self.assertIn("这是线上微信聊天，不是线下见面", SAMPLE_GUIDE)
+
+    def test_greeting_messages_are_online_chat_style(self):
+        from persona import GREETING_MESSAGES, GREETING_MESSAGES_BY_RELATIONSHIP
+        for text in GREETING_MESSAGES:
+            self.assertNotIn("过来", text)
+            self.assertNotIn("路上", text)
+        for text in GREETING_MESSAGES_BY_RELATIONSHIP["dating"]:
+            self.assertNotIn("过来", text)
+            self.assertNotIn("路上", text)
 
 
 if __name__ == "__main__":

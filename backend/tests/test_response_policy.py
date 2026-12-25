@@ -68,7 +68,7 @@ class TurnResponsePolicyTests(unittest.TestCase):
         policy = build_turn_response_policy("嗯嗯", "dating", history=[assistant("活动结束了？")])
         self.assertIn("用1句（最多2句）接住就行", policy)
         self.assertIn("可以带一点陪伴感或自己的状态", policy)
-        self.assertIn("不要冷冰冰只回“嗯/好”", policy)
+        self.assertIn("嗯，好。", policy)
         self.assertIn("不要复读问候、不要追加或反问任何问题", policy)
         self.assertIn("恋人口吻", policy)
         self.assertNotIn("知夏在向你问好", policy)
@@ -100,6 +100,8 @@ class TurnResponsePolicyTests(unittest.TestCase):
         self.assertIn("也别只丢一个“嗯/知道了/好”", policy)
         self.assertIn("该有反应的时候别只剩客套", policy)
         self.assertIn("安静陪着时简短也可以", policy)
+        # 线上聊天：不写线下动作/出门假设。
+        self.assertIn("这是线上文字聊天，不写“过来/凑近/路上注意安全”这类线下动作或出门假设", policy)
         # 单字歧义：一个词先轻轻问怎么了。
         self.assertIn("他只发了半句或一个词", policy)
         # 多气泡：想连发时直接换行、每条一行、最多 3 条

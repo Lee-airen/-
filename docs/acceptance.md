@@ -150,4 +150,4 @@ python -m acceptance.blind_eval --old acceptance/runs/<old>.json \
 - **v55 回归（97fe902）**：63 用例 / 74 轮，pass 27 / fail 0 / manual 36 / error 0；`memx_handoff` 重写后正确接上“你要去参加活动的事”；`cont_cross_session_mood` 隔几小时回来仍问“下午被老师说完那事缓过来一点没有”。
 - 已生成 A/B 盲评表 `acceptance/reports/blind-baseline-vs-v55.md`（基线 vs v55，59 条打乱顺序，密钥单独存放），待评价者盲选。
 - 真实历史采样：已生成 `acceptance/real/real_samples_v1.json`（dev 16 / holdout 8，seed 20261223，samples_hash 9b01cb8a2d1a）；`--suite real-dev` 已跑通 16 条 0 错；**holdout 保持封存**，正式验收再跑。
-- 新增 `--suite warmth`（21 条温度与退场用例）：改前 `prewarm` 基线已跑；v5.6 改后 `warm` 与全量 `v56` 通过（63 用例 pass 27 / fail 0 / manual 36 / error 0）；盲评表 `acceptance/reports/blind-warmth-prewarm-vs-warm.md` 待评价；同句 3 次回复不重复。
+- 新增 `--suite warmth`（温度与退场用例，删除“只回一个嗯”后为 20 条）：改前 `prewarm` 基线已跑；v5.6 改后 `warm` 与全量 `v56` 通过（63 用例 pass 27 / fail 0 / manual 36 / error 0）；盲评表 `blind-warmth-prewarm-vs-warm.md` 已评：新 9 / 旧 9 / 重写 2（#2、#9 已按线上语境重写并复跑）/ 删除 1（#14）；同句 3 次回复不重复。

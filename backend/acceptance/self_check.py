@@ -108,7 +108,7 @@ def run_self_check() -> dict:
         _check(checks, "memory_case_count", len(MEMORY_CASES) == 6, f"记忆专项={len(MEMORY_CASES)}")
         _check(checks, "continuity_count", len(CONTINUITY_CASES) == 4, f"连续性={len(CONTINUITY_CASES)}")
         _check(checks, "scene_count", len(SCENE_CASES) == 22, f"口语场景={len(SCENE_CASES)}")
-        _check(checks, "warmth_count", len(WARMTH_CASES) == 21, f"温度与退场={len(WARMTH_CASES)}")
+        _check(checks, "warmth_count", len(WARMTH_CASES) == 20, f"温度与退场={len(WARMTH_CASES)}")
         _check(checks, "soak_count", len(SOAK_CASES) == 1 and len(SOAK_CASES[0].turns) == 50, f"长对话={len(SOAK_CASES)}")
         _check(checks, "case_ids_unique", len(ids) == len(set(ids)), f"总数={len(ids)}")
 
