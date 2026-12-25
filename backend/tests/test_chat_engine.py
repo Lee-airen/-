@@ -1030,14 +1030,15 @@ class ChatEngineTests(unittest.TestCase):
         self.assertIn("不自行添加没提供过的动作", policy)
         # 常驻主提示词已大幅压缩；2026-12-22 增加 few-shot 语气样本后略有回升，
         # 加上动态策略与详细块的总长仍明显低于旧版“单独主提示词 + 旧规则”的体量。
-        self.assertLess(len(messages[0]["content"]) + len(policy), 5750)
+        self.assertLess(len(messages[0]["content"]) + len(policy), 6600)
 
     def test_low_energy_message_gets_no_question_policy_after_dating_history(self):
         self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
         self.engine._commit_history("u1", "小星姐，中午好啊", "中午好呀。活动结束了？")
         messages = self.engine._build_messages("u1", "嗯嗯")
         policy = self._last_system_message(messages)
-        self.assertIn("用1句（最多2句）接住就行，短到只有几个字、半句也可以", policy)
+        self.assertIn("用1句（最多2句）接住就行", policy)
+        self.assertIn("可以带一点陪伴感或自己的状态", policy)
         self.assertIn("不要复读问候、不要追加或反问任何问题", policy)
         self.assertNotIn("知夏在向你问好", policy)
 

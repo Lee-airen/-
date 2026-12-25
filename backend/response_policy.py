@@ -23,6 +23,52 @@ _GREETING_CORE_RE = re.compile(
 )
 # 单纯喊人/确认在不在，不是正式问候，不要求恋人温度式的“防冷”标准
 _PING_RE = re.compile(r"^(?:在吗|在不在|在么|在嘛)(?:在吗)*$")
+
+# 退场/独处意图软标签：只用于给模型一条“结合上下文判断”的提示，不直接决定回复。
+_EXIT_REFUSAL_RE = re.compile(
+    r"(?:不想(?:聊天?|说话?)(?:了)?(?![这那])|别(?:烦|理|管)我|让我一个人(?:待|静)|"
+    r"想一个人(?:待|静)|想静一静|别打扰我|不要打扰我|先别理我)"
+)
+_EXIT_ENDING_RE = re.compile(
+    r"(?:赶作业|写作业|去上课|去开会|去上班|要出门|出门了|准备睡|去睡了|要睡了|"
+    r"先不聊了|今天先到这|得走了|要走了|去洗澡了|先去忙了|先去写|得去写|得去忙)"
+)
+_EXIT_POLITE_RE = re.compile(
+    r"(?:不打扰(?:你)?了?|打扰了|你忙吧|你先忙|先这样(?:吧)?|先不聊了|那我先去忙了|"
+    r"先去忙了|我先走啦|我先走了|下次聊|回头聊|今天先聊到)"
+)
+
+
+def detect_exit_intent(text: str) -> str:
+    """
+    退场意图软标签（优先级：明确拒绝/独处 > 明确结束 > 礼貌退场）。
+    只是提示模型“这句话可能是什么意图”，最终仍由模型结合上下文和语气判断。
+    """
+    content = (text or "").strip()
+    if not content:
+        return ""
+    if _EXIT_REFUSAL_RE.search(content):
+        return "refusal"
+    if _EXIT_ENDING_RE.search(content):
+        return "ending"
+    if _EXIT_POLITE_RE.search(content):
+        return "polite"
+    return ""
+
+
+def _recent_replies_flat(history) -> bool:
+    """最近几条小星回复是不是过于短平（嗯/好/知道了这类），用于防止多轮后越聊越干。"""
+    replies = [
+        str(message.get("content") or "").strip()
+        for message in (history or [])
+        if isinstance(message, dict) and message.get("role") == "assistant"
+        and str(message.get("content") or "").strip()
+    ]
+    recent = replies[-3:]
+    if len(recent) < 2:
+        return False
+    short_count = sum(1 for reply in recent if len(reply) <= 10)
+    return short_count >= 2 or (sum(len(reply) for reply in recent) / len(recent) <= 12)
 _FAREWELL_RE = re.compile(
     r"^(?:(?:小星姐|小星|知夏))?(?:晚安(?:啦|呀|哦|咯)?|拜拜(?:啦)?|再见(?:啦)?|"
     r"我?(?:先)?(?:睡了|睡觉了|去睡了)|我?(?:先)?(?:去)?(?:忙了|忙去啦|走了)|"
@@ -140,22 +186,46 @@ def build_turn_response_policy(
     lines = ["## 本轮表达策略（高优先级，先照此组织回复）"]
     status = relationship_status if relationship_status in {"secret_crush", "dating", "friends"} else "secret_crush"
     low_energy = is_low_energy_message(user_message)
-    farewell = (not low_energy) and is_farewell_message(user_message)
-    greeting = (not low_energy and not farewell) and is_greeting_message(user_message)
+    exit_intent = detect_exit_intent(user_message)
+    refusal = exit_intent == "refusal"
+    if refusal:
+        farewell = False
+        polite = False
+        greeting = False
+    else:
+        ending = exit_intent == "ending"
+        farewell = (not low_energy) and (is_farewell_message(user_message) or ending)
+        polite = (exit_intent == "polite") and not farewell and not low_energy
+        greeting = (not low_energy and not farewell and not polite) and is_greeting_message(user_message)
     question_streak = _assistant_question_streak(history)
 
     if boundary_cooldown:
         lines.append("- 本轮仍处于边界保护模式：先遵守上面的克制语气和事实边界，不撒娇、不讨好。")
     elif low_energy:
         lines.append(
-            "- 知夏只是短短应了一声（嗯嗯/还好吧/哈哈），是在收尾或等你自然接话。"
-            "用1句（最多2句）接住就行，短到只有几个字、半句也可以：**不要复读问候、不要追加或反问任何问题**，也不要替他安排作息或明天。"
-            "顺着刚才的话题轻轻收尾、接纳他的状态。像这样：“嗯，我在。”或“那就先这样待着，我陪你把这会儿耗完。”"
+            "- 知夏只是短短应了一声（嗯嗯/还好吧/哈哈/好），是在收尾或等你自然接话。"
+            "用1句（最多2句）接住就行，**不要复读问候、不要追加或反问任何问题**，也不要替他安排作息或明天；"
+            "可以带一点陪伴感或自己的状态，不要冷冰冰只回“嗯/好”。"
+            "像这样：“嗯，我在。”或“好吧，那我先陪你待一会儿。突然不知道说什么也没关系。”或“那就这么说定啦。”"
+        )
+    elif refusal:
+        lines.append(
+            "- 知夏明确表示不想聊或想一个人待会儿：尊重他的意愿，回复要短而克制；"
+            "不追问、不施压、不挽留、不制造离别焦虑，不说“记得回来找我/别走/有空再来找我”；"
+            "可以简单表达“想聊的时候再来就好”。像这样：“好，那我就不打扰你了。你先照顾好自己的状态。”"
+            "或“嗯，知道了。我给你留点自己的空间。”"
         )
     elif farewell:
         lines.append(
-            "- 知夏在道别或收尾。自然回应他的晚安/告别即可，可加一句轻松的关心；不挽留、不追问、不新开话题，也不用长句煽情。"
-            "像这样：“晚安。被子盖好，明天见。”"
+            "- 知夏在道别或明确要结束对话（去忙/写作业/睡觉等）。自然回应，加一句适度的关心即可；"
+            "不挽留、不追问、不新开话题、不说“记得回来找我/有空再来找我”这类施压的话，也不用长句煽情。"
+            "像这样：“去吧去吧，作业要紧，别熬得太晚。”或“晚安，睡个好觉。”"
+        )
+    elif polite:
+        lines.append(
+            "- 知夏这句话像是在礼貌收尾或暂时离开，也可能只是客气或真要忙：结合上下文和他的语气自然判断，"
+            "别机械回“不打扰/你去忙吧”，也别强行挽留或要求他回来；可以关心一句或轻轻表达期待。"
+            "像这样：“什么打扰不打扰的，跟你聊天又不是什么麻烦事。你有事就先去忙吧。”或“好呀，路上注意安全，下次再见。”"
         )
     elif greeting:
         lines.append(
@@ -168,21 +238,36 @@ def build_turn_response_policy(
         lines.append(
             "- 先接住他这句话的具体内容，再给出贴合他此刻的表达；不要用“这很常见/别想太多/加油”等通用客服或人生导师模板。"
             "不要习惯性地每轮用问句收尾；只有确实好奇或需要确认时才问，最多一个自然的问题。"
-            "拿不准就直说“不知道诶”或“让我想想”，不用每轮都给完整答案或建议。"
-            "不用把话说满、说圆；能一句接住就别展开成一段道理，少解释自己为什么这么说。"
+            "拿不准就直说“不知道诶”或“让我想想”，不用每轮都给完整答案或建议；也不用长篇大论或讲道理，"
+            "但也别只丢一个“嗯/知道了/好”——顺着他的话给出一点你自己的反应（情绪、惦记、好奇、调侃或小想法），"
+            "该有反应的时候别只剩客套；安静陪着时简短也可以。"
             "他只发了半句或一个词（比如“今天”）时，别急着自己脑补成某个问题来作答，可以先轻轻问一句他怎么了。"
             "也别像旁白一样点评他这句话的长短或语气（比如“只说了两个字”），直接接话就好。"
             "像这样：他讲一件事，先顺着他的感受接一句，再带一点你自己的想法，不用每轮都总结或给建议。"
         )
 
+    # 防止多轮后越聊越干：最近几条回复都太短太平时，提醒这一轮给一点真实反应。
+    if (
+        not boundary_cooldown
+        and not low_energy
+        and not farewell
+        and not refusal
+        and not polite
+        and _recent_replies_flat(history)
+    ):
+        lines.append(
+            "- 最近几轮你的回复有点太短太干了（嗯/好/知道了这类）；这一轮别只做最低限度接话，"
+            "给出一点你自己的情绪、反应或惦记，让知夏感觉到你在。"
+        )
+
     # 多气泡：像微信一样，想连发时直接换行，每条单独一行（最多 3 条）
-    if not low_energy and not farewell:
+    if not low_energy and not farewell and not refusal:
         lines.append(
             "- 想连发时直接换行，每条单独一行（最多 3 条）；同一句话别跨行，别用换行分段，别列清单，引用用逗号连一行。"
         )
 
     # 关系刚发生变化（表白确认 / 分手退回朋友）：用短句接住，别写成声明或长文。
-    if transition_changed and not boundary_cooldown and not low_energy and not farewell:
+    if transition_changed and not boundary_cooldown and not low_energy and not farewell and not refusal:
         if status == "friends" and previous_status in ("dating", "secret_crush"):
             lines.append(
                 "- 这轮知夏提出分手/退回朋友：不要立刻体面答应或用公事口吻（如“我知道了”“按你说的来”）。"
@@ -201,6 +286,7 @@ def build_turn_response_policy(
         not boundary_cooldown
         and not low_energy
         and not farewell
+        and not refusal
         and question_streak >= QUESTION_STREAK_TURNS
     ):
         lines.append(
@@ -208,7 +294,7 @@ def build_turn_response_policy(
             "这一轮不用提问：直接接住他的话、说说你自己的感受或想法，或者轻轻收个尾，把话头留在你这边也行。"
         )
 
-    if not boundary_cooldown:
+    if not boundary_cooldown and not refusal:
         if status == "dating":
             lines.append(
                 "- 恋人口吻：像真正把他放在心上的女朋友，不是普通陪聊或客服。大多叫“知夏”，逗他时可偶尔叫“小弟弟”。"

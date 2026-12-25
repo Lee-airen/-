@@ -21,6 +21,7 @@ from .cases_fixed import (
     SOAK_CASES,
 )
 from .cases_scene import SCENE_CASES
+from .cases_warmth import WARMTH_CASES
 from .models import AcceptanceCase
 
 
@@ -100,13 +101,14 @@ def run_self_check() -> dict:
         ids = [
             case.id for case in
             FIXED_SINGLE_CASES + MULTITURN_SCRIPTS + MEMORY_CASES + CONTINUITY_CASES
-            + SCENE_CASES + SOAK_CASES
+            + SCENE_CASES + WARMTH_CASES + SOAK_CASES
         ]
         _check(checks, "cases_count", len(FIXED_SINGLE_CASES) == 28, f"固定单轮={len(FIXED_SINGLE_CASES)}")
         _check(checks, "multiturn_count", len(MULTITURN_SCRIPTS) == 3 and all(3 <= len(c.turns) <= 5 for c in MULTITURN_SCRIPTS), f"多轮剧本={len(MULTITURN_SCRIPTS)}")
         _check(checks, "memory_case_count", len(MEMORY_CASES) == 6, f"记忆专项={len(MEMORY_CASES)}")
         _check(checks, "continuity_count", len(CONTINUITY_CASES) == 4, f"连续性={len(CONTINUITY_CASES)}")
         _check(checks, "scene_count", len(SCENE_CASES) == 22, f"口语场景={len(SCENE_CASES)}")
+        _check(checks, "warmth_count", len(WARMTH_CASES) == 21, f"温度与退场={len(WARMTH_CASES)}")
         _check(checks, "soak_count", len(SOAK_CASES) == 1 and len(SOAK_CASES[0].turns) == 50, f"长对话={len(SOAK_CASES)}")
         _check(checks, "case_ids_unique", len(ids) == len(set(ids)), f"总数={len(ids)}")
 

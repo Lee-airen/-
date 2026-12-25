@@ -354,8 +354,8 @@ class PersonaTests(unittest.TestCase):
         greeting_with_detail = build_system_prompt(
             relationship_status="dating", latest_user_message="小星姐，中午好啊"
         )
-        self.assertLess(len(base), 4080)
-        self.assertLess(len(greeting_with_detail), 4780)
+        self.assertLess(len(base), 4950)
+        self.assertLess(len(greeting_with_detail), 5650)
         self.assertNotIn("### 说话的感觉", base)
         self.assertNotIn("说话风格：", base)
         self.assertEqual(base.count("## 固定人物档案"), 1)
@@ -402,7 +402,8 @@ class PersonaTests(unittest.TestCase):
             if not reply.rstrip().endswith(("？", "?"))
         ]
         self.assertGreaterEqual(len(non_question), 10)
-        self.assertIn("也不用每轮都用问句收尾", build_tone_samples_section("dating"))
+        self.assertIn("也不用每轮用问句收尾", build_tone_samples_section("dating"))
+        self.assertIn("该有反应的时候", build_tone_samples_section("dating"))
 
     def test_tone_samples_do_not_contain_fact_overreach_triggers(self):
         # 样本会进入 grounding_text，不能含“一整天/我刚吃了/明天要早起”这类可被当事实引用的词。

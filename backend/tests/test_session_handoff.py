@@ -90,6 +90,51 @@ class SessionHandoffTests(unittest.TestCase):
         self.assertIn("知夏说“我明天要去参加活动”", hint)
         self.assertNotIn("你回了", hint)
 
+    def test_skips_ack_only_and_pure_time_queries(self):
+        ts = NOW - 3 * 3600
+        for last_user in ("好的，我知道了", "嗯嗯", "哈哈", "现在几点钟了？", "今天星期几"):
+            with self.subTest(last_user=last_user):
+                history = [
+                    msg("user", "我明天要去参加活动", ts - 300),
+                    msg("assistant", "活动怎么样，还顺利吗？", ts - 290),
+                    msg("user", last_user, ts - 10),
+                    msg("assistant", "嗯，知道就好。", ts),
+                ]
+                hint = build_session_handoff_hint(history, NOW, user_message="小星姐，中午好啊")
+                self.assertIsNotNone(hint)
+                self.assertIn("我明天要去参加活动", hint)
+                self.assertNotIn(last_user, hint)
+
+    def test_returns_none_when_only_ack_or_pure_time_history(self):
+        ts = NOW - 3 * 3600
+        for last_user in ("好的，我知道了", "现在几点钟了？"):
+            with self.subTest(last_user=last_user):
+                history = [
+                    msg("user", "嗯嗯", ts - 60),
+                    msg("assistant", "嗯，我在。", ts - 50),
+                    msg("user", last_user, ts - 10),
+                    msg("assistant", "嗯，知道就好。", ts),
+                ]
+                self.assertIsNone(
+                    build_session_handoff_hint(history, NOW, user_message="小星姐，中午好啊")
+                )
+
+    def test_keeps_short_messages_with_real_content_or_emotion(self):
+        ts = NOW - 3 * 3600
+        for last_user, reply in (
+            ("好，那我明天就按照你说的方法试试。", "好呀，明天试完跟我说说。"),
+            ("知道了，不过我还是有点担心。", "担心什么呀，跟我说说。"),
+            ("明天下午三点要去面试，现在几点了？", "现在晚上七点五十二分，明天面试别熬太晚。"),
+        ):
+            with self.subTest(last_user=last_user):
+                history = [
+                    msg("user", last_user, ts - 10),
+                    msg("assistant", reply, ts),
+                ]
+                hint = build_session_handoff_hint(history, NOW, user_message="小星姐，中午好啊")
+                self.assertIsNotNone(hint)
+                self.assertIn(last_user[:8], hint)
+
 
 if __name__ == "__main__":
     unittest.main()

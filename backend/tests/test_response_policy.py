@@ -12,6 +12,7 @@ from response_policy import (  # noqa: E402
     LOW_ENERGY_FALLBACKS,
     build_turn_response_policy,
     build_retry_instruction,
+    detect_exit_intent,
     find_response_violations,
     repair_unresolved_style,
     is_farewell_message,
@@ -65,7 +66,9 @@ class MessageModeTests(unittest.TestCase):
 class TurnResponsePolicyTests(unittest.TestCase):
     def test_low_energy_reply_forbids_question_and_forces_statement(self):
         policy = build_turn_response_policy("嗯嗯", "dating", history=[assistant("活动结束了？")])
-        self.assertIn("用1句（最多2句）接住就行，短到只有几个字、半句也可以", policy)
+        self.assertIn("用1句（最多2句）接住就行", policy)
+        self.assertIn("可以带一点陪伴感或自己的状态", policy)
+        self.assertIn("不要冷冰冰只回“嗯/好”", policy)
         self.assertIn("不要复读问候、不要追加或反问任何问题", policy)
         self.assertIn("恋人口吻", policy)
         self.assertNotIn("知夏在向你问好", policy)
@@ -81,6 +84,7 @@ class TurnResponsePolicyTests(unittest.TestCase):
     def test_farewell_does_not_start_new_topic_or_ask(self):
         policy = build_turn_response_policy("晚安", "dating", history=[])
         self.assertIn("不挽留、不追问、不新开话题", policy)
+        self.assertIn("不说“记得回来找我/有空再来找我”这类施压的话", policy)
 
     def test_ordinary_reply_has_anti_assistant_style(self):
         policy = build_turn_response_policy("今天复习有点累", "dating", history=[])
@@ -92,8 +96,11 @@ class TurnResponsePolicyTests(unittest.TestCase):
         self.assertIn("不用每轮都给完整答案或建议", policy)
         # 不做旁白式点评（基线里出现过“话只说了两个字”）。
         self.assertIn("别像旁白一样点评他这句话的长短或语气", policy)
-        # 反“太完整/太会说”与单字歧义：能一句接住就别展开成道理；一个词先问怎么了。
-        self.assertIn("不用把话说满、说圆", policy)
+        # 不要求长篇大论，但也不许只剩“嗯/知道了/好”：该有反应的时候要有自己的情绪或态度。
+        self.assertIn("也别只丢一个“嗯/知道了/好”", policy)
+        self.assertIn("该有反应的时候别只剩客套", policy)
+        self.assertIn("安静陪着时简短也可以", policy)
+        # 单字歧义：一个词先轻轻问怎么了。
         self.assertIn("他只发了半句或一个词", policy)
         # 多气泡：想连发时直接换行、每条一行、最多 3 条
         self.assertIn("想连发时直接换行，每条单独一行（最多 3 条）", policy)
@@ -479,6 +486,66 @@ class ResponseViolationTests(unittest.TestCase):
                 "晚上好呀。今天过得怎么样？", "小星姐，晚上好呀", "dating",
                 history=[], handoff_hint=hint,
             ),
+        )
+
+
+class ExitIntentPolicyTests(unittest.TestCase):
+    def test_exit_intent_priority_refusal_then_ending_then_polite(self):
+        # 明确拒绝/独处优先：即使带“去睡了”理由也先按拒绝处理
+        self.assertEqual(detect_exit_intent("今天不想聊天，我先去睡了。"), "refusal")
+        self.assertEqual(detect_exit_intent("我现在不想聊天"), "refusal")
+        self.assertEqual(detect_exit_intent("让我一个人待会儿"), "refusal")
+        # 明确结束（带离开理由）
+        self.assertEqual(detect_exit_intent("我得去赶作业了，先不聊了"), "ending")
+        self.assertEqual(detect_exit_intent("我准备睡觉了"), "ending")
+        # 模糊的礼貌退场
+        self.assertEqual(detect_exit_intent("那我就不打扰你了"), "polite")
+        self.assertEqual(detect_exit_intent("我先走啦"), "polite")
+        # 普通消息不误判
+        self.assertEqual(detect_exit_intent("今天天气不错"), "")
+        self.assertEqual(detect_exit_intent("不想聊这个，换个话题吧"), "")
+        # 包含实质内容的时间问题不误判为纯时间查询（此处只验证不是退场）
+        self.assertEqual(detect_exit_intent("明天下午三点要去面试，现在几点了？"), "")
+
+    def test_refusal_policy_respects_space_and_skips_intimate_style(self):
+        policy = build_turn_response_policy("我现在不想聊天", "dating", history=[])
+        self.assertIn("明确表示不想聊或想一个人待会儿", policy)
+        self.assertIn("不追问、不施压、不挽留", policy)
+        self.assertIn("不说“记得回来找我/别走/有空再来找我”", policy)
+        self.assertNotIn("恋人口吻", policy)
+        # 拒绝轮不鼓励连发
+        self.assertNotIn("想连发时直接换行", policy)
+
+    def test_polite_exit_policy_is_contextual_not_template(self):
+        policy = build_turn_response_policy("那我就不打扰你了", "dating", history=[])
+        self.assertIn("像是在礼貌收尾或暂时离开", policy)
+        self.assertIn("结合上下文和他的语气自然判断", policy)
+        self.assertIn("别机械回“不打扰/你去忙吧”", policy)
+        self.assertIn("也别强行挽留或要求他回来", policy)
+
+    def test_ending_policy_is_warm_but_no_pressure(self):
+        policy = build_turn_response_policy("我得去赶作业了，先不聊了", "dating", history=[])
+        self.assertIn("道别或明确要结束对话", policy)
+        self.assertIn("不挽留、不追问、不新开话题", policy)
+        self.assertIn("不说“记得回来找我/有空再来找我”这类施压的话", policy)
+
+    def test_recent_flat_replies_adds_warmth_nudge(self):
+        flat_history = [assistant("嗯，知道就好。"), assistant("那就这么定了。")]
+        policy = build_turn_response_policy("今天吃什么好呢", "dating", history=flat_history)
+        self.assertIn("最近几轮你的回复有点太短太干了", policy)
+        self.assertIn("别只做最低限度接话", policy)
+        warm_history = [
+            assistant("知夏，辛苦啦。先别想别的，过来靠一会儿，我在这儿呢。"),
+            assistant("怎么突然这么客气呀，跟我还这么见外。"),
+        ]
+        self.assertNotIn(
+            "最近几轮你的回复有点太短太干了",
+            build_turn_response_policy("今天吃什么好呢", "dating", history=warm_history),
+        )
+        # 低能量/道别轮不叠加这条提醒
+        self.assertNotIn(
+            "最近几轮你的回复有点太短太干了",
+            build_turn_response_policy("嗯嗯", "dating", history=flat_history),
         )
 
 

@@ -35,6 +35,7 @@ from .cases_fixed import (  # noqa: E402
     SOAK_CASES,
 )
 from .cases_scene import SCENE_CASES  # noqa: E402
+from .cases_warmth import WARMTH_CASES  # noqa: E402
 from .checks import case_status, evaluate_checks  # noqa: E402
 from .config import (  # noqa: E402
     DEFAULT_RUNS,
@@ -60,6 +61,7 @@ SUITES = {
     "memory": MEMORY_CASES,
     "continuity": CONTINUITY_CASES,
     "scene": SCENE_CASES,
+    "warmth": WARMTH_CASES,
     "soak": SOAK_CASES,
     "all": ALL_FIXED_CASES + SCENE_CASES,
 }

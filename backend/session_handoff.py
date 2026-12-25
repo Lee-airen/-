@@ -10,6 +10,7 @@
 from datetime import datetime
 from typing import Optional
 from zoneinfo import ZoneInfo
+import re
 
 from response_policy import is_farewell_message, is_greeting_message, is_low_energy_message
 
@@ -17,6 +18,33 @@ SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 HANDOFF_GAP_SECONDS = 2 * 60 * 60
 HANDOFF_MAX_AGE_SECONDS = 7 * 24 * 3600
 _EXCERPT_CHARS = 36
+
+# 纯确认/应答词：整条消息只由这些词（可带标点）组成时，没有独立延续价值。
+_ACK_TOKEN_RE = re.compile(
+    r"^(?:好的?|我?(?:知道了?|明白了?|懂了|收到(?:了)?)|嗯+|哦+|噢+|喔+|行|可以|好吧?|"
+    r"谢谢|多谢|哈哈+|嘿嘿+|呵呵|好嘞|好哒|ok|okay)$",
+    re.IGNORECASE,
+)
+# 纯问时间/日期/星期：不包含其它实质信息才算“无内容”。
+_PURE_TIME_QUERY_RE = re.compile(
+    r"^(?:小星姐?[，,\s]*)?(?:请问|那个|话说)?[，,\s]*"
+    r"(?:现在|当前|目前|今天|今日)?[，,\s]*(?:是)?[，,\s]*"
+    r"(?:几点(?:钟)?(?:了)?|多少点(?:了)?|什么时间(?:了)?|几号(?:了)?|"
+    r"几月几号(?:了)?|星期几(?:了)?|周几(?:了)?)"
+    r"(?:了|啦|呀|啊|呢)?$"
+)
+
+
+def _is_ack_only(content: str) -> bool:
+    """整条消息只由确认/应答词组成（如“好的，我知道了”“嗯嗯”）→ 无独立延续价值。"""
+    parts = [part for part in re.split(r"[\s，,。.!！?？~～…、；;:：]+", content or "") if part]
+    return bool(parts) and all(_ACK_TOKEN_RE.match(part) for part in parts)
+
+
+def _is_pure_time_query(content: str) -> bool:
+    """只问当前时间/日期/星期，不含其它实质信息。"""
+    core = re.sub(r"[\s，,。.!！?？~～…]+$", "", (content or "").strip())
+    return bool(core) and bool(_PURE_TIME_QUERY_RE.match(core))
 
 
 def _excerpt(text: str, limit: int = _EXCERPT_CHARS) -> str:
@@ -54,6 +82,8 @@ def _last_substantive_exchange(history):
             is_low_energy_message(content)
             or is_farewell_message(content)
             or is_greeting_message(content)
+            or _is_ack_only(content)
+            or _is_pure_time_query(content)
         ):
             continue
         reply = ""
