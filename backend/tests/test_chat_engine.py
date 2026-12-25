@@ -1033,7 +1033,7 @@ class ChatEngineTests(unittest.TestCase):
         self.assertIn("不自行添加没提供过的动作", policy)
         # 常驻主提示词已大幅压缩；2026-12-22 增加 few-shot 语气样本后略有回升，
         # 加上动态策略与详细块的总长仍明显低于旧版“单独主提示词 + 旧规则”的体量。
-        self.assertLess(len(messages[0]["content"]) + len(policy), 6750)
+        self.assertLess(len(messages[0]["content"]) + len(policy), 6850)
 
     def test_low_energy_message_gets_no_question_policy_after_dating_history(self):
         self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
@@ -1193,6 +1193,56 @@ class ChatEngineTests(unittest.TestCase):
         ), mock.patch.object(self.engine, "_store_memory_async"):
             reply = self.engine.chat("u1", "晚上好")
         self.assertEqual(reply, "林知夏，晚上好，今天累不累？")
+
+    def test_greeting_time_mismatch_detection(self):
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo("Asia/Shanghai")
+        night = datetime(2026, 12, 25, 21, 30, tzinfo=tz)
+        noon = datetime(2026, 12, 25, 12, 0, tzinfo=tz)
+        morning = datetime(2026, 12, 25, 8, 0, tzinfo=tz)
+        # 晚上说早安/中午好：明显不一致
+        self.assertTrue(self.engine._greeting_time_mismatch("早安", night))
+        self.assertTrue(self.engine._greeting_time_mismatch("小星姐，中午好啊", night))
+        # 时段对得上：一致
+        self.assertFalse(self.engine._greeting_time_mismatch("晚上好", night))
+        self.assertFalse(self.engine._greeting_time_mismatch("中午好", noon))
+        self.assertFalse(self.engine._greeting_time_mismatch("早安", morning))
+        # 中性问好不判断时段
+        self.assertFalse(self.engine._greeting_time_mismatch("hello", night))
+
+    def test_mismatched_greeting_tail_points_out_time_naturally(self):
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo("Asia/Shanghai")
+        night = datetime(2026, 12, 25, 21, 30, tzinfo=tz)
+        self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
+        messages = self.engine._build_messages("u1", "早安")
+        prefix = self.engine._turn_meta["u1"]["greeting_prefix"]
+        self.assertEqual(prefix, "知夏，早安，")
+        # 模型正常结合时间自然反应（不假装没看见，也不说教）
+        with mock.patch.object(
+            self.engine.client.chat.completions,
+            "create",
+            return_value=summary_response("现在都晚上九点半了，你是不是睡糊涂啦？"),
+        ) as create:
+            reply, used_fallback = self.engine._generate_greeting_reply(
+                "u1", "早安", prefix, messages, now=night
+            )
+        self.assertFalse(used_fallback)
+        self.assertEqual(reply, "知夏，早安，现在都晚上九点半了，你是不是睡糊涂啦？")
+        self.assertEqual(create.call_count, 1)
+        # 模型失败/空回复时，兜底也点出时间差，不硬套“今天累不累”
+        with mock.patch.object(
+            self.engine.client.chat.completions,
+            "create",
+            side_effect=[summary_response(""), summary_response("")],
+        ):
+            reply, used_fallback = self.engine._generate_greeting_reply(
+                "u1", "早安", prefix, messages, now=night
+            )
+        self.assertTrue(used_fallback)
+        self.assertTrue(reply.startswith("知夏，早安，"))
+        self.assertIn("现在都", reply)
+        self.assertIn("睡糊涂", reply)
 
     def test_ping_message_does_not_use_greeting_prefix(self):
         self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")

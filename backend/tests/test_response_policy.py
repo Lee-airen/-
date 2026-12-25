@@ -592,6 +592,10 @@ class GreetingPrefixTests(unittest.TestCase):
         self.assertIn("只输出后半句", policy)
         self.assertIn("不要重复用户名和问好", policy)
         self.assertNotIn("知夏，来啦", policy)
+        # 时段不一致：不能假装没看见，要结合实际时间自然反应（可调侃，不说教），且不照抄历史
+        self.assertIn("不要假装没看见", policy)
+        self.assertIn("不要照抄历史里你上一轮说过的句子", policy)
+        self.assertNotIn("不要纠正时间差", policy)
 
     def test_fixed_prefix_with_nonempty_tail_passes_cold_greeting_check(self):
         prefix = "知夏，晚上好，"

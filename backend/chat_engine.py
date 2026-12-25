@@ -1144,8 +1144,44 @@ class ChatEngine:
                 break
         return tail.strip()
 
-    def _greeting_fallback_tail(self, now: datetime, user_id: str) -> str:
+    @staticmethod
+    def _greeting_period(word: str) -> str:
+        """时间类问好词对应的大致时段；你好/嗨等中性问好返回空串。"""
+        if word in ("早上好", "早安", "上午好"):
+            return "morning"
+        if word == "中午好":
+            return "noon"
+        if word == "下午好":
+            return "afternoon"
+        if word in ("傍晚好", "晚上好", "夜里好"):
+            return "evening"
+        return ""
+
+    @staticmethod
+    def _hour_period(hour: int) -> str:
+        hour = int(hour or 0) % 24
+        if 5 <= hour < 11:
+            return "morning"
+        if 11 <= hour < 14:
+            return "noon"
+        if 14 <= hour < 17:
+            return "afternoon"
+        return "evening"  # 17:00–次日 04:59 归为傍晚/晚上
+
+    def _greeting_time_mismatch(self, user_message: str, now: datetime) -> bool:
+        """用户问好与当前时段是否明显不一致（如晚上说早安/中午好）。"""
+        word = extract_greeting_word(user_message)
+        period = self._greeting_period(word)
+        if not period:
+            return False
         now_sh = now.astimezone(SHANGHAI_TZ) if now.tzinfo else now.replace(tzinfo=SHANGHAI_TZ)
+        return period != self._hour_period(now_sh.hour)
+
+    def _greeting_fallback_tail(self, now: datetime, user_id: str, user_message: str = "") -> str:
+        now_sh = now.astimezone(SHANGHAI_TZ) if now.tzinfo else now.replace(tzinfo=SHANGHAI_TZ)
+        # 兜底也遵守“结合实际时间”：晚上说早安/中午好时，不硬套“今天累不累”，而是自然点出时间差
+        if user_message and self._greeting_time_mismatch(user_message, now_sh):
+            return f"现在都{_chinese_colloquial_time(now_sh)}了，你是不是睡糊涂啦？"
         seed = len(self._get_history(user_id)) + int(now.timestamp() // 60)
         return pick_greeting_tail_fallback(now_sh.hour, seed, self._recent_assistant_texts(user_id))
 
@@ -1155,7 +1191,7 @@ class ChatEngine:
         返回 (完整回复, 是否用了兜底后半句)。
         """
         now = now or datetime.now().astimezone()
-        fallback_tail = self._greeting_fallback_tail(now, user_id)
+        fallback_tail = self._greeting_fallback_tail(now, user_id, user_message)
 
         def build_full(raw_text: str) -> str:
             tail = self._clean_greeting_tail(raw_text, greeting_prefix, user_message)
