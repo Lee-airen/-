@@ -273,6 +273,13 @@ def summarize(results: list) -> dict:
     for turn in turns:
         for code in turn.get("violations", []):
             violation_counts[code] = violation_counts.get(code, 0) + 1
+    # 重复回复诊断：同一句 assistant 回复在整个 suite 里出现多次的次数（含兜底模板复读）
+    reply_counts = {}
+    for turn in turns:
+        reply = str(turn.get("reply") or "").strip()
+        if reply:
+            reply_counts[reply] = reply_counts.get(reply, 0) + 1
+    duplicate_reply_turns = sum(count for count in reply_counts.values() if count > 1)
 
     def _avg(values):
         return round(sum(values) / len(values), 1) if values else None
@@ -294,6 +301,7 @@ def summarize(results: list) -> dict:
         ) if turns else 0.0,
         "retried_turns": sum(1 for turn in turns if turn.get("retried")),
         "fallback_turns": sum(1 for turn in turns if turn.get("fallback")),
+        "duplicate_reply_turns": duplicate_reply_turns,
         "violation_counts": violation_counts,
     }
 

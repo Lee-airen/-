@@ -48,6 +48,15 @@ class HistoryStoreTests(unittest.TestCase):
         store.append("u1", "user", "第三条")
         self.assertEqual([m["content"] for m in store.load("u1")], ["第二条", "第三条"])
 
+    def test_source_is_persisted(self):
+        store = HistoryStore(data_dir=self.data_dir)
+        store.append("u1", "assistant", "知夏，看到你，我忍不住开心起来。", source="fallback")
+        store.append("u1", "assistant", "正常的回复。")
+        reopened = HistoryStore(data_dir=self.data_dir)
+        rows = reopened.load("u1")
+        self.assertEqual(rows[0]["source"], "fallback")
+        self.assertNotIn("source", rows[1])
+
     def test_corrupt_file_is_backed_up(self):
         path = self.data_dir_path / HistoryStore.FILE_NAME
         path.write_text("{broken json", encoding="utf-8")

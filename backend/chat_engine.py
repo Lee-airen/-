@@ -27,6 +27,9 @@ from relationship_events import (
     transition_reason,
 )
 from response_policy import (
+    DATING_GREETING_FALLBACKS,
+    FACT_SAFE_FALLBACKS,
+    LOW_ENERGY_FALLBACKS,
     build_retry_instruction,
     build_turn_response_policy,
     find_response_violations,
@@ -138,6 +141,17 @@ _WEEKDAYS_CN = "一二三四五六日"
 _CN_DIGITS = "零一二三四五六七八九"
 _WEB_SEARCH_TOOLS = [{"type": "deepseek_web_search"}]
 _FALLBACK_REPLY = "嗯……我好像走神了一下，你刚才说什么？"
+# 所有硬编码兜底句（重写后仍不合格 / 兜底修复 / 空回复）。它们只用于应急，
+# 不应作为风格样本留在模型上下文里，否则模型会复读成口头禅。
+_FALLBACK_TEXTS = frozenset(
+    {_FALLBACK_REPLY, *LOW_ENERGY_FALLBACKS, *DATING_GREETING_FALLBACKS, *FACT_SAFE_FALLBACKS}
+)
+# 模型上下文里替换兜底句的占位说明（保留轮次结构，但不暴露模板原文）。
+_FALLBACK_CONTEXT_PLACEHOLDER = "（上轮为系统兜底回复，原文从略）"
+
+
+def _is_fallback_reply(text: str) -> bool:
+    return (text or "").strip() in _FALLBACK_TEXTS
 _LOCAL_TIME_QUESTION_RE = re.compile(
     r"^(?:小星[，,\s]*)?"
     r"(?:(?:请问|那个|话说)[，,\s]*)?"
@@ -458,7 +472,7 @@ class ChatEngine:
             self.histories[user_id] = self._history.load(user_id)
         return self.histories[user_id]
 
-    def _commit_history(self, user_id: str, user_message: str, reply: str):
+    def _commit_history(self, user_id: str, user_message: str, reply: str, source: str = None):
         """把一轮对话写入短期历史：内存视图与磁盘同步更新"""
         history = self._get_history(user_id)
 
@@ -466,8 +480,11 @@ class ChatEngine:
         history.append({"role": "user", "content": user_message, "ts": user_ts})
 
         if reply:
-            reply_ts = self._history.append(user_id, "assistant", reply)
-            history.append({"role": "assistant", "content": reply, "ts": reply_ts})
+            reply_ts = self._history.append(user_id, "assistant", reply, source=source)
+            row = {"role": "assistant", "content": reply, "ts": reply_ts}
+            if source:
+                row["source"] = source
+            history.append(row)
 
     def clear_history(self, user_id: str):
         """清空短期上下文、临时边界冷却和小星心情；保留固定人设、关系进展与长期记忆。"""
@@ -589,6 +606,27 @@ class ChatEngine:
         # 与当前固定人设冲突的旧关系/旧身份回复只从模型上下文和摘要输入隐藏，
         # 历史文件与界面保留原文。
         pending = [m for m in pending if not _is_legacy_persona_reply(m)]
+        # 系统兜底模板句（含旧数据里没有 source 标记、但内容就是兜底句的）也不能当风格样本，
+        # 否则模型会反复照抄“知夏，看到你，我忍不住开心起来。”这类固定句；这里保留轮次结构，
+        # 只把原文替换成占位说明（历史文件与界面仍保留原文）。
+        model_pending = []
+        for message in pending:
+            if (
+                isinstance(message, dict)
+                and message.get("role") == "assistant"
+                and (
+                    message.get("source") == "fallback"
+                    or _is_fallback_reply(message.get("content", ""))
+                )
+            ):
+                model_pending.append({
+                    "role": "assistant",
+                    "content": _FALLBACK_CONTEXT_PLACEHOLDER,
+                    "ts": message.get("ts"),
+                })
+            else:
+                model_pending.append(message)
+        pending = model_pending
         summary = info.get("summary", "") if info else ""
         return summary, pending
 
@@ -1016,9 +1054,10 @@ class ChatEngine:
                         recent_texts=self._recent_assistant_texts(user_id),
                     )
 
-            # 记录对话历史（短期，已落盘）
+            # 记录对话历史（短期，已落盘）；兜底模板句打 source 标记
             reply = _normalize_bubbles_text(reply) or _FALLBACK_REPLY
-            self._commit_history(user_id, user_message, reply)
+            source = "fallback" if _is_fallback_reply(reply) else None
+            self._commit_history(user_id, user_message, reply, source=source)
 
             # 结构化事实先同步落盘，避免回复后立即退出时丢记忆
             self._store_memory_sync(user_id, user_message, reply)
@@ -1032,15 +1071,15 @@ class ChatEngine:
             # 否则历史里会留下连续的 user，下一轮上下文就错位
             print(f"[WARN] 对话请求失败: {e}", flush=True)
             reply = _FALLBACK_REPLY
-            self._commit_history(user_id, user_message, reply)
+            self._commit_history(user_id, user_message, reply, source="fallback")
             return reply
 
     def _repair_seed(self, user_id: str) -> int:
         """兜底句的变体种子：随对话轮次和时间变化，避免每次都是同一句。"""
         return len(self._get_history(user_id)) + int(datetime.now().timestamp() // 60)
 
-    def _recent_assistant_texts(self, user_id: str, limit: int = 6) -> list:
-        """最近几条小星回复，用来避开兜底句复读。"""
+    def _recent_assistant_texts(self, user_id: str, limit: int = 40) -> list:
+        """最近若干条小星回复，用来避开兜底句复读（覆盖更长历史，避免旧兜底句被再次选中）。"""
         rows = [
             str(m.get("content") or "").strip()
             for m in self._get_history(user_id)
@@ -1204,7 +1243,8 @@ class ChatEngine:
                 # 正常结束、部分输出或用户停止：把实际说出口的内容成对落盘。
                 # 多气泡按“一行一条”规范成一条 assistant 消息（换行连接），兼容上下文格式。
                 final_text = _normalize_bubbles_text("".join(emitted))
-                self._commit_history(user_id, user_message, final_text)
+                source = "fallback" if _is_fallback_reply(final_text) else None
+                self._commit_history(user_id, user_message, final_text, source=source)
                 self._store_memory_sync(user_id, user_message, final_text)
                 self._store_memory_async(user_id, user_message, final_text)
 
@@ -1327,11 +1367,14 @@ class ChatEngine:
             f"{multi}不要用“晚上好呀，今天过得怎么样”这种模板问候，可以带一点你此刻的状态或惦记；不要长篇大论。只输出消息正文。"
         )
 
-    def _commit_assistant_history(self, user_id: str, text: str):
+    def _commit_assistant_history(self, user_id: str, text: str, source: str = None):
         """只追加一条小星的主动消息到短期历史（没有对应的用户消息）。"""
         history = self._get_history(user_id)
-        ts = self._history.append(user_id, "assistant", text)
-        history.append({"role": "assistant", "content": text, "ts": ts})
+        ts = self._history.append(user_id, "assistant", text, source=source)
+        row = {"role": "assistant", "content": text, "ts": ts}
+        if source:
+            row["source"] = source
+        history.append(row)
 
     def _build_proactive_messages(self, user_id: str, instruction: str, now_dt: datetime) -> list:
         now_sh = now_dt.astimezone(SHANGHAI_TZ)
@@ -1393,7 +1436,8 @@ class ChatEngine:
         if not text or any(bad in text for bad in ("作为AI", "作为人工智能", "系统提示", "记忆里")):
             text = self._proactive_fallback(kind, window)
         if text:
-            self._commit_assistant_history(user_id, text)
+            source = "fallback" if text == self._proactive_fallback(kind, window) else None
+            self._commit_assistant_history(user_id, text, source=source)
         return {"message": text, "kind": kind, "emotion": self.get_emotion(user_id)}
 
     # ===== 开场白 =====

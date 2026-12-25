@@ -1148,6 +1148,46 @@ class ChatEngineTests(unittest.TestCase):
         self.assertIn(reply, DATING_GREETING_FALLBACKS)
         self.assertNotIn(cold, [m["content"] for m in self.engine._get_history("u1")])
 
+    def test_fallback_reply_is_marked_and_hidden_from_model_history(self):
+        self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
+        cold = "晚上好呀。今天过得怎么样？"
+        with mock.patch.object(
+            self.engine.client.chat.completions,
+            "create",
+            side_effect=[summary_response(cold), summary_response(cold)],
+        ):
+            reply = self.engine.chat("u1", "小星姐，晚上好啊")
+        self.assertIn(reply, DATING_GREETING_FALLBACKS)
+        history = self.engine._get_history("u1")
+        self.assertEqual(history[-1]["source"], "fallback")
+        self.assertEqual(history[-1]["content"], reply)  # 历史原文/界面展示保留
+        _, pending = self.engine._history_for_model("u1")
+        last = pending[-1]
+        self.assertEqual(last["role"], "assistant")
+        self.assertNotIn(reply, last["content"])       # 模型上下文不再暴露模板原文
+        self.assertIn("兜底", last["content"])
+
+    def test_legacy_fallback_line_without_source_is_hidden_too(self):
+        self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
+        self.engine._commit_assistant_history("u1", "知夏，看到你，我忍不住开心起来。")
+        _, pending = self.engine._history_for_model("u1")
+        self.assertNotIn("忍不住开心起来", pending[-1]["content"])
+        self.assertIn("兜底", pending[-1]["content"])
+
+    def test_normal_reply_has_no_fallback_source_and_stays_in_model_history(self):
+        self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
+        self.engine._commit_history("u1", "今天有点累", "辛苦了，先歇会儿。")
+        self.assertNotIn("source", self.engine._get_history("u1")[-1])
+        _, pending = self.engine._history_for_model("u1")
+        self.assertEqual(pending[-1]["content"], "辛苦了，先歇会儿。")
+
+    def test_recent_assistant_texts_covers_long_history_for_fallback_dedupe(self):
+        self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
+        for index in range(12):
+            self.engine._commit_assistant_history("u1", f"第{index}条正常回复，稍微长一点点。")
+        texts = self.engine._recent_assistant_texts("u1")
+        self.assertEqual(len(texts), 12)  # 超过旧的 6 条窗口
+
     def test_empty_rewrite_never_restores_rejected_draft(self):
         self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
         cold = "晚上好呀。今天过得怎么样？"

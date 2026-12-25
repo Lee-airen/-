@@ -68,15 +68,22 @@ class HistoryStore:
         with self._lock:
             return [dict(m) for m in self._users.get(user_id, [])]
 
-    def append(self, user_id: str, role: str, content: str):
-        """追加一条消息并落盘；超过上限只淘汰最旧的。返回这条消息的 ts。"""
+    def append(self, user_id: str, role: str, content: str, source: str = None):
+        """追加一条消息并落盘；超过上限只淘汰最旧的。返回这条消息的 ts。
+
+        source 可选：如 "fallback" 表示系统兜底模板句（仍保留在历史里供界面/接续使用，
+        但构造模型上下文时会被隐藏，避免模型把兜底句当口头禅复读）。
+        """
         with self._lock:
             items = self._users.setdefault(user_id, [])
             ts = time.time()
             # 摘要按时间戳切片；保证同一用户的消息时间戳严格递增。
             if items and ts <= items[-1].get("ts", 0):
                 ts = items[-1].get("ts", 0) + 1e-6
-            items.append({"role": role, "content": content, "ts": ts})
+            message = {"role": role, "content": content, "ts": ts}
+            if source:
+                message["source"] = source
+            items.append(message)
             if len(items) > self._max_records:
                 del items[:len(items) - self._max_records]
             self._save()
