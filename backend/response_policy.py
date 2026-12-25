@@ -24,6 +24,69 @@ _GREETING_CORE_RE = re.compile(
 # 单纯喊人/确认在不在，不是正式问候，不要求恋人温度式的“防冷”标准
 _PING_RE = re.compile(r"^(?:在吗|在不在|在么|在嘛)(?:在吗)*$")
 
+# 问好词：用户说“晚上好/晚上好呀/小星姐，晚上好啊”等，固定回“用户名+问好，”，后半句交给模型。
+_GREETING_WORDS = ("早上好", "早安", "上午好", "中午好", "下午好", "傍晚好", "晚上好", "夜里好")
+_GREETING_TRAILING_RE = re.compile(r"(?:呀|啊|哦|噢|呐|嘛|鸭|啦|咯|呢)+$")
+
+
+def is_ping_message(text: str) -> bool:
+    """只是喊人/确认在不在（在吗/在不在），不是正式问候。"""
+    core = _tidy(text or "")
+    return bool(core and _PING_RE.fullmatch(core))
+
+
+def extract_greeting_word(text: str) -> str:
+    """从用户消息里提取规范化问好词（去掉称呼与语气词）；不是纯问好则返回空串。"""
+    core = _ADDRESS_PREFIX_RE.sub("", _tidy(text or ""))
+    core = _GREETING_TRAILING_RE.sub("", core)
+    if not core:
+        return ""
+    lower = core.lower()
+    if lower in ("hello", "hi") or core in ("你好", "嗨", "哈喽") or re.fullmatch(r"嗨+|哈喽", core):
+        return "你好"
+    for word in _GREETING_WORDS:
+        if core == word:
+            return word
+    return ""
+
+
+def build_greeting_prefix(user_name: str, user_message: str) -> str:
+    """固定问好前缀：“用户名，问好，”。不是纯问好返回空串。"""
+    word = extract_greeting_word(user_message)
+    if not word:
+        return ""
+    name = (user_name or "").strip() or "知夏"
+    return f"{name}，{word}，"
+
+
+# 问好后半句的兜底池（模型失败/空回复时用），按时段给一句自然的关心。
+GREETING_TAIL_FALLBACKS = {
+    "morning": ("今天精神怎么样？", "早饭吃了没？", "今天有什么安排呀？"),
+    "noon": ("午饭吃了没？", "今天上午忙不忙？", "中午记得好好吃饭。"),
+    "afternoon": ("下午忙不忙？", "今天还顺利吗？", "别忘了起来活动一下。"),
+    "evening": ("今天累不累？", "晚饭吃了没？", "今天过得怎么样？"),
+    "late": ("这么晚还没睡呀？", "今天累不累？", "别熬太晚，早点歇着。"),
+}
+
+
+def greeting_tail_pool(hour: int) -> tuple:
+    """按小时（上海时间）返回问好后半句兜底池。"""
+    hour = int(hour or 0) % 24
+    if 5 <= hour < 11:
+        return GREETING_TAIL_FALLBACKS["morning"]
+    if 11 <= hour < 14:
+        return GREETING_TAIL_FALLBACKS["noon"]
+    if 14 <= hour < 18:
+        return GREETING_TAIL_FALLBACKS["afternoon"]
+    if 18 <= hour < 23:
+        return GREETING_TAIL_FALLBACKS["evening"]
+    return GREETING_TAIL_FALLBACKS["late"]
+
+
+def pick_greeting_tail_fallback(hour: int, variant_seed: int = 0, recent_texts=None) -> str:
+    """挑一句问好后半句兜底，避开最近说过的。"""
+    return _pick_fallback(greeting_tail_pool(hour), variant_seed, recent_texts)
+
 # 退场/独处意图软标签：只用于给模型一条“结合上下文判断”的提示，不直接决定回复。
 _EXIT_REFUSAL_RE = re.compile(
     r"(?:不想(?:聊天?|说话?)(?:了)?(?![这那])|别(?:烦|理|管)我|让我一个人(?:待|静)|"
@@ -178,6 +241,7 @@ def build_turn_response_policy(
     recall_hint: Optional[str] = None,
     handoff_hint: Optional[str] = None,
     previous_status: Optional[str] = None,
+    greeting_prefix: Optional[str] = None,
 ) -> Optional[str]:
     """生成本轮附加在系统消息末尾的表达策略；冷却中只保留事实边界。"""
     if not (user_message or "").strip():
@@ -228,12 +292,22 @@ def build_turn_response_policy(
             "像这样：“怎么这么客气。你又没打扰到我，有事就先去忙吧。”或“好，那你先去忙，下次再聊。”"
         )
     elif greeting:
-        lines.append(
-            "- 知夏在向你问好。别做礼貌的问候复读机：用你的口吻接住，并带一点有对象的温度——对他的惦记、贴近的关心，"
-            "或今日生活参考允许的一条心情。能陈述就别强行加问句，也别照搬历史里的旧问候。"
-            "若知夏按他的时段问候（比如晚上说中午好），顺着他说，不要纠正时间差（别说“我这边其实已经……”）。"
-            "像这样：“知夏，来啦。刚还想着你今天怎么样呢。”或“中午好呀，你先说，我听着。”"
-        )
+        if greeting_prefix:
+            lines.append(
+                f"- 知夏在向你问好。别做礼貌的问候复读机：本轮开头固定由系统输出“{greeting_prefix}”，"
+                "你只接后面那一句（1 句、不超过 22 字）：结合当前时间和此刻状态，用小星的口吻自然关心或惦记他"
+                "（比如今天累不累、饭吃了没、还没睡呀），带一点真实的惦记、想他或贴近的关心；"
+                "不要重复用户名和问好，不要另起称呼，不要长篇大论，最多一个问句，也别机械套模板。"
+                "若知夏的问候与当前时间不一致（比如晚上说早安/中午好），顺着他的问好说，不要纠正时间差（别说“这会儿都晚上了”）。"
+                "若本轮有跨会话接续提示，可以顺口接一句。只输出后半句，像这样：“今天累不累？”或“晚饭吃了没，别又凑合。”"
+            )
+        else:
+            lines.append(
+                "- 知夏在向你问好。别做礼貌的问候复读机：用你的口吻接住，并带一点有对象的温度——对他的惦记、贴近的关心，"
+                "或今日生活参考允许的一条心情。能陈述就别强行加问句，也别照搬历史里的旧问候。"
+                "若知夏按他的时段问候（比如晚上说中午好），顺着他说，不要纠正时间差（别说“我这边其实已经……”）。"
+                "像这样：“知夏，来啦。刚还想着你今天怎么样呢。”或“中午好呀，你先说，我听着。”"
+            )
     else:
         lines.append(
             "- 先接住他这句话的具体内容，再给出贴合他此刻的表达；不要用“这很常见/别想太多/加油”等通用客服或人生导师模板。"
@@ -371,6 +445,7 @@ def find_response_violations(
     boundary_cooldown: bool = False,
     grounding_text: str = "",
     handoff_hint: str = "",
+    greeting_prefix: Optional[str] = None,
 ) -> list[str]:
     """
     高置信检查生成草稿是否明显违反本轮硬约束。
@@ -425,8 +500,13 @@ def find_response_violations(
     elif greeting and status == "dating" and not _PING_RE.fullmatch(_tidy(user_message)):
         # 只有“晚上好，知夏。”仍只是换了称呼的寒暄，必须有惦记/亲昵、真实共同约定，或回扣“上次聊到哪”。
         # 单纯“在吗”只是喊人，不按恋人问候的防冷标准要求，避免被重写成泛泛问候或兜底。
+        # 固定问好模式（用户名+问好+，+ 模型后半句）：前缀已固定，只要后半句不是空的/只有标点，就算有内容。
+        prefix_tail = ""
+        if greeting_prefix and text.startswith(greeting_prefix):
+            prefix_tail = text[len(greeting_prefix):].strip()
         if not (
-            INTIMACY_MARKERS_RE.search(text)
+            (greeting_prefix and len(prefix_tail) >= 4 and re.search(r"[\u4e00-\u9fffA-Za-z0-9]", prefix_tail))
+            or INTIMACY_MARKERS_RE.search(text)
             or _WARM_REFERENCE_RE.search(text)
             or _references_handoff(text, handoff_hint)
         ):

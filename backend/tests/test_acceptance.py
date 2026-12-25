@@ -286,7 +286,7 @@ class SelfCheckTests(unittest.TestCase):
 class TurnDiagTests(unittest.TestCase):
     def test_chat_stream_records_retry_and_fallback_diag(self):
         from chat_engine import ChatEngine
-        from response_policy import DATING_GREETING_FALLBACKS
+        from response_policy import FACT_SAFE_FALLBACKS
 
         tmp_dir = tempfile.mkdtemp(prefix="xiaoxing-diag-test-")
         self.addCleanup(shutil.rmtree, tmp_dir, True)
@@ -299,26 +299,25 @@ class TurnDiagTests(unittest.TestCase):
         )
         engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
 
-        cold = "晚上好呀。今天过得怎么样？"
-        cold_response = SimpleNamespace(
-            choices=[SimpleNamespace(message=SimpleNamespace(content=cold))]
-        )
+        overreach = "回来啦，活动一整天挺耗神的吧。"
         chunks = [SimpleNamespace(
-            choices=[SimpleNamespace(delta=SimpleNamespace(content=cold))]
+            choices=[SimpleNamespace(delta=SimpleNamespace(content=overreach))]
         )]
+        empty_rewrite = SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=""))]
+        )
         with mock.patch.object(
             engine.client.chat.completions,
             "create",
-            side_effect=[iter(chunks), cold_response, cold_response],
+            side_effect=[iter(chunks), empty_rewrite],
         ), mock.patch.object(engine, "_store_memory_async"):
-            text = "".join(engine.chat_stream("u1", "小星姐，晚上好啊"))
+            text = "".join(engine.chat_stream("u1", "小星姐，我回来了。"))
 
         diag = engine._turn_diag["u1"]
         self.assertTrue(diag["retried"])
         self.assertTrue(diag["fallback"])
-        self.assertIn("dating_greeting_cold", diag["hard_violations"])
-        self.assertIn(text, DATING_GREETING_FALLBACKS)
-
+        self.assertIn("fact_overreach", diag["hard_violations"])
+        self.assertIn(text, FACT_SAFE_FALLBACKS)
 
 if __name__ == "__main__":
     unittest.main()

@@ -35,7 +35,12 @@ from persona import (
     SHANGHAI_TZ,
 )
 from summary_store import SummaryStore
-from response_policy import DATING_GREETING_FALLBACKS, FACT_SAFE_FALLBACKS
+from response_policy import (
+    DATING_GREETING_FALLBACKS,
+    FACT_SAFE_FALLBACKS,
+    GREETING_TAIL_FALLBACKS,
+    LOW_ENERGY_FALLBACKS,
+)
 
 
 def make_temp_dir():
@@ -368,21 +373,20 @@ class ChatEngineTests(unittest.TestCase):
 
     def test_chat_uses_flash_and_web_search_tools(self):
         fake_response = SimpleNamespace(
-            choices=[SimpleNamespace(message=SimpleNamespace(content="你好呀"))]
+            choices=[SimpleNamespace(message=SimpleNamespace(content="今天挺晴的"))]
         )
         with mock.patch.object(
             self.engine.client.chat.completions,
             "create",
             return_value=fake_response,
         ) as create, mock.patch.object(self.engine, "_store_memory_async"):
-            reply = self.engine.chat("u1", "你好")
+            reply = self.engine.chat("u1", "今天天气怎么样")
 
-        self.assertEqual(reply, "你好呀")
+        self.assertEqual(reply, "今天挺晴的")
         kwargs = create.call_args.kwargs
         self.assertEqual(kwargs["model"], "deepseek-flash")
         self.assertEqual(kwargs["tools"], [{"type": "deepseek_web_search"}])
         self.assertEqual(kwargs["extra_body"], {"thinking": {"type": "disabled"}})
-
     def test_chat_persists_structured_facts_before_async_semantic_layer(self):
         fake_response = SimpleNamespace(
             choices=[SimpleNamespace(message=SimpleNamespace(content="记住啦"))]
@@ -493,14 +497,13 @@ class ChatEngineTests(unittest.TestCase):
             "create",
             return_value=iter(fake_chunks),
         ) as create, mock.patch.object(self.engine, "_store_memory_async"):
-            reply = "".join(self.engine.chat_stream("u1", "你好"))
+            reply = "".join(self.engine.chat_stream("u1", "今天天气怎么样"))
 
         self.assertEqual(reply, "你好")
         kwargs = create.call_args.kwargs
         self.assertEqual(kwargs["model"], "deepseek-flash")
         self.assertEqual(kwargs["tools"], [{"type": "deepseek_web_search"}])
         self.assertEqual(kwargs["extra_body"], {"thinking": {"type": "disabled"}})
-
     def test_summary_triggers_at_60_and_persists(self):
         self._seed_history(30)
         with mock.patch.object(
@@ -1065,57 +1068,52 @@ class ChatEngineTests(unittest.TestCase):
 
     # ===== 生成后高置信自检与一次定向重写 =====
 
-    def test_cold_greeting_is_rewritten_before_commit(self):
+    def test_greeting_uses_fixed_prefix_and_model_tail(self):
         self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
-        cold = "晚上好呀。今天过得怎么样？"
-        warm = "知夏，晚上好呀。看到你消息，我心里就软下来了。"
         with mock.patch.object(
             self.engine.client.chat.completions,
             "create",
-            side_effect=[summary_response(cold), summary_response(warm)],
-        ) as create:
+            return_value=summary_response("今天累不累？"),
+        ) as create, mock.patch.object(self.engine, "_store_memory_async"):
             reply = self.engine.chat("u1", "小星姐，晚上好啊")
 
-        self.assertEqual(reply, warm)
-        self.assertEqual(create.call_count, 2)
-        retry_kwargs = create.call_args_list[1].kwargs
-        self.assertEqual(retry_kwargs["temperature"], 0.55)
-        self.assertNotIn("stream", retry_kwargs)
-        self.assertTrue(
-            any(
-                m.get("role") == "system" and "最终回复自检未通过" in m.get("content", "")
-                for m in retry_kwargs["messages"]
-            )
+        self.assertEqual(reply, "知夏，晚上好，今天累不累？")
+        self.assertEqual(create.call_count, 1)
+        kwargs = create.call_args.kwargs
+        self.assertFalse(kwargs.get("stream", False))
+        self.assertNotIn("tools", kwargs)  # 问好不需要联网搜索
+        policy = next(
+            m["content"] for m in reversed(kwargs["messages"][:-1]) if m.get("role") == "system"
         )
+        self.assertIn("本轮开头固定由系统输出“知夏，晚上好，”", policy)
+        self.assertIn("只输出后半句", policy)
         history = self.engine._get_history("u1")
         self.assertEqual(history[-2]["content"], "小星姐，晚上好啊")
-        self.assertEqual(history[-1]["content"], warm)
-        self.assertNotIn(cold, [m["content"] for m in history])
-
+        self.assertEqual(history[-1]["content"], "知夏，晚上好，今天累不累？")
+        self.assertNotIn("source", history[-1])
     def test_stream_gate_never_exposes_rejected_draft(self):
         self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
-        cold = "晚上好呀。今天过得怎么样？"
-        warm = "知夏，晚上好呀。看到你消息，我心里就软下来了。"
+        overreach = "回来啦，活动一整天挺耗神的吧。"
+        safe = "回来啦，活动还顺利吗？"
         chunks = [
-            SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=cold[:4]))]),
-            SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=cold[4:]))]),
+            SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=overreach[:6]))]),
+            SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=overreach[6:]))]),
         ]
         with mock.patch.object(
             self.engine.client.chat.completions,
             "create",
-            side_effect=[iter(chunks), summary_response(warm)],
+            side_effect=[iter(chunks), summary_response(safe)],
         ) as create, mock.patch.object(self.engine, "_store_memory_async"):
-            streamed = list(self.engine.chat_stream("u1", "小星姐，晚上好啊"))
+            streamed = list(self.engine.chat_stream("u1", "小星姐，我回来了。"))
 
-        self.assertEqual("".join(streamed), warm)
-        self.assertNotIn(cold, "".join(streamed))
+        self.assertEqual("".join(streamed), safe)
+        self.assertNotIn("一整天", "".join(streamed))
         self.assertEqual(create.call_count, 2)
         self.assertTrue(create.call_args_list[0].kwargs.get("stream"))
         self.assertFalse(create.call_args_list[1].kwargs.get("stream", False))
         history = self.engine._get_history("u1")
-        self.assertEqual(history[-1]["content"], warm)
-        self.assertNotIn(cold, [m["content"] for m in history])
-
+        self.assertEqual(history[-1]["content"], safe)
+        self.assertNotIn(overreach, [m["content"] for m in history])
     def test_fact_overreach_draft_is_rewritten_to_respect_unknown_duration(self):
         overreach = "回来啦。活动一整天挺耗神的吧。"
         safe = "回来啦，活动还顺利吗？"
@@ -1134,30 +1132,34 @@ class ChatEngineTests(unittest.TestCase):
         )
         self.assertEqual(self.engine._get_history("u1")[-1]["content"], safe)
 
-    def test_second_failed_greeting_uses_safe_non_generic_fallback(self):
+    def test_greeting_falls_back_to_time_tail_when_model_empty(self):
         self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
-        cold = "晚上好呀。今天过得怎么样？"
         with mock.patch.object(
             self.engine.client.chat.completions,
             "create",
-            side_effect=[summary_response(cold), summary_response(cold)],
-        ) as create:
+            side_effect=[summary_response(""), summary_response("")],
+        ) as create, mock.patch.object(self.engine, "_store_memory_async"):
             reply = self.engine.chat("u1", "小星姐，晚上好啊")
 
         self.assertEqual(create.call_count, 2)
-        self.assertIn(reply, DATING_GREETING_FALLBACKS)
-        self.assertNotIn(cold, [m["content"] for m in self.engine._get_history("u1")])
-
+        prefix = "知夏，晚上好，"
+        self.assertTrue(reply.startswith(prefix))
+        tail = reply[len(prefix):]
+        all_tails = {t for pool in GREETING_TAIL_FALLBACKS.values() for t in pool}
+        self.assertIn(tail, all_tails)
+        history = self.engine._get_history("u1")
+        self.assertEqual(history[-1]["source"], "fallback")
+        self.assertEqual(history[-1]["content"], reply)
     def test_fallback_reply_is_marked_and_hidden_from_model_history(self):
         self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
-        cold = "晚上好呀。今天过得怎么样？"
+        bad = "知夏，你在干嘛呢？"
         with mock.patch.object(
             self.engine.client.chat.completions,
             "create",
-            side_effect=[summary_response(cold), summary_response(cold)],
-        ):
-            reply = self.engine.chat("u1", "小星姐，晚上好啊")
-        self.assertIn(reply, DATING_GREETING_FALLBACKS)
+            side_effect=[summary_response(bad), summary_response(bad)],
+        ), mock.patch.object(self.engine, "_store_memory_async"):
+            reply = self.engine.chat("u1", "嗯嗯")
+        self.assertIn(reply, LOW_ENERGY_FALLBACKS)
         history = self.engine._get_history("u1")
         self.assertEqual(history[-1]["source"], "fallback")
         self.assertEqual(history[-1]["content"], reply)  # 历史原文/界面展示保留
@@ -1166,6 +1168,39 @@ class ChatEngineTests(unittest.TestCase):
         self.assertEqual(last["role"], "assistant")
         self.assertNotIn(reply, last["content"])       # 模型上下文不再暴露模板原文
         self.assertIn("兜底", last["content"])
+    def test_greeting_stream_yields_fixed_prefix_and_model_tail(self):
+        self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
+        with mock.patch.object(
+            self.engine.client.chat.completions,
+            "create",
+            return_value=summary_response("知夏，晚上好，晚饭吃了没？"),
+        ) as create, mock.patch.object(self.engine, "_store_memory_async"):
+            streamed = list(self.engine.chat_stream("u1", "晚上好呀"))
+
+        reply = "".join(streamed)
+        # 模型复读的前缀被剥掉，只保留后半句；开头仍固定“用户名+问好+，”
+        self.assertEqual(reply, "知夏，晚上好，晚饭吃了没？")
+        self.assertTrue(reply.startswith("知夏，晚上好，"))
+        self.assertEqual(self.engine._get_history("u1")[-1]["content"], reply)
+
+    def test_greeting_prefix_uses_name_from_memory(self):
+        self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
+        self.engine.memory_manager.set_single_fact("u1", "name", "林知夏")
+        with mock.patch.object(
+            self.engine.client.chat.completions,
+            "create",
+            return_value=summary_response("今天累不累？"),
+        ), mock.patch.object(self.engine, "_store_memory_async"):
+            reply = self.engine.chat("u1", "晚上好")
+        self.assertEqual(reply, "林知夏，晚上好，今天累不累？")
+
+    def test_ping_message_does_not_use_greeting_prefix(self):
+        self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
+        self.assertFalse(self.engine._greeting_prefix_for("u1", "在吗"))
+        self.assertFalse(self.engine._greeting_prefix_for("u1", "在吗在吗"))
+        self.assertEqual(self.engine._greeting_prefix_for("u1", "小星姐，晚上好啊"), "知夏，晚上好，")
+        self.assertEqual(self.engine._greeting_prefix_for("u1", "早安"), "知夏，早安，")
+        self.assertEqual(self.engine._greeting_prefix_for("u1", "hello"), "知夏，你好，")
 
     def test_legacy_fallback_line_without_source_is_hidden_too(self):
         self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
@@ -1190,18 +1225,17 @@ class ChatEngineTests(unittest.TestCase):
 
     def test_empty_rewrite_never_restores_rejected_draft(self):
         self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
-        cold = "晚上好呀。今天过得怎么样？"
+        bad = "知夏，你在干嘛呢？"
         with mock.patch.object(
             self.engine.client.chat.completions,
             "create",
-            side_effect=[summary_response(cold), summary_response("")],
-        ) as create:
-            reply = self.engine.chat("u1", "小星姐，晚上好啊")
+            side_effect=[summary_response(bad), summary_response("")],
+        ) as create, mock.patch.object(self.engine, "_store_memory_async"):
+            reply = self.engine.chat("u1", "嗯嗯")
 
         self.assertEqual(create.call_count, 2)
-        self.assertIn(reply, DATING_GREETING_FALLBACKS)
-        self.assertNotIn(cold, [m["content"] for m in self.engine._get_history("u1")])
-
+        self.assertIn(reply, LOW_ENERGY_FALLBACKS)
+        self.assertNotIn(bad, [m["content"] for m in self.engine._get_history("u1")])
     def test_empty_rewrite_after_fact_overreach_uses_safe_floor(self):
         overreach = "回来啦。活动一整天挺耗神的吧。"
         with mock.patch.object(
@@ -1541,33 +1575,27 @@ class ChatEngineTests(unittest.TestCase):
             reply = "".join(engine.chat_stream("u1", "今天有点累"))
         self.assertEqual(reply, "第一句。\n第二句。")
 
-    def test_cold_greeting_retry_keeps_session_handoff_hint(self):
-        """问候初稿偏冷被重写时，重写指令里要带上“上次聊到哪”，避免兜底成泛泛问候。"""
+    def test_greeting_prefix_tail_prompt_keeps_session_handoff_hint(self):
+        """固定问好模式下，后半句提示词仍带上“上次聊到哪”，让模型能自然接上旧事。"""
         self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
         self.engine._commit_history("u1", "我明天要去参加活动", "活动怎么样，还顺利吗？")
         for item in self.engine._get_history("u1"):
             item["ts"] = item["ts"] - 3 * 3600
 
-        cold = "晚上好呀。今天过得怎么样？"
-        cold_chunk = SimpleNamespace(
-            choices=[SimpleNamespace(delta=SimpleNamespace(content=cold))]
-        )
-        warm_response = summary_response("知夏，晚上好呀。今天的活动后来怎么样了？")
         with mock.patch.object(
             self.engine.client.chat.completions,
             "create",
-            side_effect=[iter([cold_chunk]), warm_response],
+            return_value=summary_response("今天的活动后来怎么样了？"),
         ) as create, mock.patch.object(self.engine, "_store_memory_async"):
             reply = "".join(self.engine.chat_stream("u1", "小星姐，晚上好呀"))
 
-        self.assertEqual(reply, "知夏，晚上好呀。今天的活动后来怎么样了？")
-        retry_messages = create.call_args_list[1].kwargs["messages"]
-        retry_system = next(
-            m["content"] for m in reversed(retry_messages[:-1]) if m.get("role") == "system"
+        self.assertEqual(reply, "知夏，晚上好，今天的活动后来怎么样了？")
+        messages = create.call_args.kwargs["messages"]
+        policy = next(
+            m["content"] for m in reversed(messages[:-1]) if m.get("role") == "system"
         )
-        self.assertIn("上次", retry_system)
-        self.assertIn("我明天要去参加活动", retry_system)
-
+        self.assertIn("上次聊到哪", policy)
+        self.assertIn("我明天要去参加活动", policy)
 
 if __name__ == "__main__":
     unittest.main()

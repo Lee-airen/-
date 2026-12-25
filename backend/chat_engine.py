@@ -30,9 +30,14 @@ from response_policy import (
     DATING_GREETING_FALLBACKS,
     FACT_SAFE_FALLBACKS,
     LOW_ENERGY_FALLBACKS,
+    build_greeting_prefix,
     build_retry_instruction,
     build_turn_response_policy,
+    extract_greeting_word,
     find_response_violations,
+    is_greeting_message,
+    is_ping_message,
+    pick_greeting_tail_fallback,
     repair_unresolved_style,
 )
 from boundary_guard import detect_boundary_event
@@ -926,6 +931,9 @@ class ChatEngine:
                 ),
             })
 
+        # 问好固定前缀：“用户名+问好+，”由系统输出，模型只写后半句（结合时间与小星口吻）。
+        greeting_prefix = self._greeting_prefix_for(user_id, user_message)
+
         # 把逐轮表达策略放在最靠近当前用户消息的位置，优先级高于前文的背景描述。
         response_policy = build_turn_response_policy(
             user_message,
@@ -936,6 +944,7 @@ class ChatEngine:
             recall_hint=recall_hint,
             handoff_hint=handoff_hint,
             previous_status=relationship_update.get("previous_status"),
+            greeting_prefix=greeting_prefix or None,
         )
         if response_policy:
             messages.append({"role": "system", "content": response_policy})
@@ -955,6 +964,7 @@ class ChatEngine:
             # 主动想起的旧事、上次聊到哪既然作为提示给了模型，也一并算作有出处的真实旧事。
             "grounding_text": "\n".join(grounding_parts),
             "handoff_hint": handoff_hint or "",
+            "greeting_prefix": greeting_prefix or "",
         }
         return messages
 
@@ -996,6 +1006,7 @@ class ChatEngine:
             boundary_cooldown=bool(meta.get("boundary_cooldown", False)),
             grounding_text=str(meta.get("grounding_text") or ""),
             handoff_hint=str(meta.get("handoff_hint") or ""),
+            greeting_prefix=str(meta.get("greeting_prefix") or "") or None,
         )
 
     def _retry_reply_for_quality(self, messages: list, user_message: str, violations: list[str], user_id: str = None):
@@ -1033,8 +1044,19 @@ class ChatEngine:
     def chat(self, user_id: str, user_message: str) -> str:
         """处理一条用户消息，返回机器人回复"""
         messages = self._build_messages(user_id, user_message)
+        greeting_prefix = str((self._turn_meta.get(user_id) or {}).get("greeting_prefix") or "")
 
         try:
+            if greeting_prefix:
+                # 固定问好：前缀由系统给出，模型只写后半句
+                reply, used_fallback = self._generate_greeting_reply(
+                    user_id, user_message, greeting_prefix, messages
+                )
+                source = "fallback" if used_fallback else None
+                self._commit_history(user_id, user_message, reply, source=source)
+                self._store_memory_sync(user_id, user_message, reply)
+                self._store_memory_async(user_id, user_message, reply)
+                return reply
             response = self.client.chat.completions.create(
                 **self._completion_kwargs(messages, user_message)
             )
@@ -1073,6 +1095,105 @@ class ChatEngine:
             reply = _FALLBACK_REPLY
             self._commit_history(user_id, user_message, reply, source="fallback")
             return reply
+
+    def _user_display_name(self, user_id: str) -> str:
+        """问好前缀用的用户名：优先长期记忆里的名字槽位，没有就用固定称呼“知夏”。"""
+        if self.memory_manager:
+            try:
+                name = self.memory_manager.get_slot_value(user_id, "name")
+                if name and str(name).strip():
+                    return str(name).strip()
+            except Exception:
+                pass
+        return "知夏"
+
+    def _greeting_prefix_for(self, user_id: str, user_message: str) -> str:
+        """纯问好（不含“在吗”式喊人）返回固定前缀“用户名，问好，”，否则返回空串。"""
+        if not user_message or is_ping_message(user_message) or not is_greeting_message(user_message):
+            return ""
+        return build_greeting_prefix(self._user_display_name(user_id), user_message)
+
+    @staticmethod
+    def _clean_greeting_tail(text: str, greeting_prefix: str, user_message: str) -> str:
+        """模型有时会复读“知夏，晚上好，……”开头；这里把前缀/称呼/问好剥掉，只留后半句。"""
+        tail = (text or "").strip()
+        if not tail:
+            return ""
+        name = greeting_prefix.split("，", 1)[0] if "，" in greeting_prefix else ""
+        word = extract_greeting_word(user_message)
+        prefixes = [p for p in (
+            greeting_prefix,
+            f"{name}，{word}" if name and word else "",
+            f"{name}，",
+            f"{name}：",
+            f"{name}:",
+            word,
+            name,
+        ) if p]
+        for _ in range(3):
+            changed = False
+            for token in prefixes:
+                if tail.startswith(token):
+                    rest = tail[len(token):].lstrip()
+                    # 只在后面是标点/空白，或已经剥过一次（说明确实是复读开头）时才剥，避免误伤“你好不容易…”这类正文
+                    if not rest or rest[0] in "，,。.!！?？…、：: " or token in (greeting_prefix, f"{name}，{word}"):
+                        tail = rest.lstrip("，,。.!！?？…、：: ")
+                        changed = True
+                        break
+            if not changed:
+                break
+        return tail.strip()
+
+    def _greeting_fallback_tail(self, now: datetime, user_id: str) -> str:
+        now_sh = now.astimezone(SHANGHAI_TZ) if now.tzinfo else now.replace(tzinfo=SHANGHAI_TZ)
+        seed = len(self._get_history(user_id)) + int(now.timestamp() // 60)
+        return pick_greeting_tail_fallback(now_sh.hour, seed, self._recent_assistant_texts(user_id))
+
+    def _generate_greeting_reply(self, user_id: str, user_message: str, greeting_prefix: str, messages: list, now=None):
+        """
+        问好固定回复：系统输出“用户名，问好，”，模型只生成后半句（结合当前时间与小星人设）。
+        返回 (完整回复, 是否用了兜底后半句)。
+        """
+        now = now or datetime.now().astimezone()
+        fallback_tail = self._greeting_fallback_tail(now, user_id)
+
+        def build_full(raw_text: str) -> str:
+            tail = self._clean_greeting_tail(raw_text, greeting_prefix, user_message)
+            return f"{greeting_prefix}{tail}" if tail else ""
+
+        def call_model(msgs: list, temperature=None) -> str:
+            kwargs = self._completion_kwargs(msgs, user_message, stream=False)
+            kwargs.pop("tools", None)  # 问好不需要联网搜索，省延迟
+            if temperature is not None:
+                kwargs["temperature"] = temperature
+            response = self.client.chat.completions.create(**kwargs)
+            return (response.choices[0].message.content or "").strip()
+
+        try:
+            raw = call_model(messages)
+            full = build_full(raw)
+            violations = (
+                self._reply_quality_violations(user_id, user_message, full)
+                if full else ["dating_greeting_cold"]
+            )
+            if violations:
+                instruction = build_retry_instruction(violations)
+                instruction += (
+                    f"\n- 注意：开头“{greeting_prefix}”已由系统固定输出，你只输出它后面那一句，"
+                    "不要重复用户名和问好，不要写两行。"
+                )
+                retry_messages = list(messages[:-1]) + [
+                    {"role": "system", "content": instruction},
+                    messages[-1],
+                ]
+                raw = call_model(retry_messages, temperature=min(0.55, 0.8))
+                full = build_full(raw)
+                if not full or self._reply_quality_violations(user_id, user_message, full):
+                    return f"{greeting_prefix}{fallback_tail}", True
+            return full, False
+        except Exception as e:
+            print(f"[WARN] 问好回复生成失败，使用后半句兜底: {type(e).__name__}", flush=True)
+            return f"{greeting_prefix}{fallback_tail}", True
 
     def _repair_seed(self, user_id: str) -> int:
         """兜底句的变体种子：随对话轮次和时间变化，避免每次都是同一句。"""
@@ -1120,6 +1241,29 @@ class ChatEngine:
                     except Exception:
                         pass
                 upstream = None
+
+        greeting_prefix = str((self._turn_meta.get(user_id) or {}).get("greeting_prefix") or "")
+        if greeting_prefix:
+            # 固定问好：先出“用户名+问好+，”，模型只生成后半句；整句校验通过后按块吐出（首字即时）
+            reply, used_fallback = self._generate_greeting_reply(
+                user_id, user_message, greeting_prefix, messages
+            )
+            diag["fallback"] = bool(used_fallback)
+            try:
+                for piece in self._reply_chunks(reply):
+                    if stop_requested():
+                        stopped = True
+                        break
+                    emitted.append(piece)
+                    yield piece
+            finally:
+                self._turn_diag[user_id] = diag
+                final_text = _normalize_bubbles_text("".join(emitted))
+                source = "fallback" if used_fallback else None
+                self._commit_history(user_id, user_message, final_text, source=source)
+                self._store_memory_sync(user_id, user_message, final_text)
+                self._store_memory_async(user_id, user_message, final_text)
+            return
 
         def hard_violations(text: str) -> list:
             return [

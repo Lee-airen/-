@@ -10,9 +10,13 @@ from response_policy import (  # noqa: E402
     DATING_GREETING_FALLBACKS,
     FACT_SAFE_FALLBACKS,
     LOW_ENERGY_FALLBACKS,
+    build_greeting_prefix,
     build_turn_response_policy,
     build_retry_instruction,
     detect_exit_intent,
+    extract_greeting_word,
+    greeting_tail_pool,
+    pick_greeting_tail_fallback,
     find_response_violations,
     repair_unresolved_style,
     is_farewell_message,
@@ -549,6 +553,81 @@ class ExitIntentPolicyTests(unittest.TestCase):
             "最近几轮你的回复有点太短太干了",
             build_turn_response_policy("嗯嗯", "dating", history=flat_history),
         )
+
+
+class GreetingPrefixTests(unittest.TestCase):
+    def test_extract_greeting_word(self):
+        cases = {
+            "晚上好": "晚上好",
+            "小星姐，晚上好啊": "晚上好",
+            "小星姐，中午好": "中午好",
+            "早安": "早安",
+            "早上好呀": "早上好",
+            "hello": "你好",
+            "Hi!": "你好",
+            "嗨": "你好",
+            "哈喽": "你好",
+            "在吗": "",
+            "晚上好，今天好累": "",
+            "今天天气不错": "",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(extract_greeting_word(text), expected)
+
+    def test_build_greeting_prefix(self):
+        self.assertEqual(build_greeting_prefix("知夏", "小星姐，晚上好啊"), "知夏，晚上好，")
+        self.assertEqual(build_greeting_prefix("林知夏", "早安"), "林知夏，早安，")
+        self.assertEqual(build_greeting_prefix("知夏", "hello"), "知夏，你好，")
+        self.assertEqual(build_greeting_prefix("知夏", "在吗"), "")
+        self.assertEqual(build_greeting_prefix("", "晚上好"), "知夏，晚上好，")
+
+    def test_greeting_prefix_policy_only_asks_for_tail(self):
+        policy = build_turn_response_policy(
+            "小星姐，晚上好啊", "dating", history=[], greeting_prefix="知夏，晚上好，"
+        )
+        self.assertIn("知夏在向你问好", policy)
+        self.assertIn("本轮开头固定由系统输出“知夏，晚上好，”", policy)
+        self.assertIn("只接后面那一句", policy)
+        self.assertIn("只输出后半句", policy)
+        self.assertIn("不要重复用户名和问好", policy)
+        self.assertNotIn("知夏，来啦", policy)
+
+    def test_fixed_prefix_with_nonempty_tail_passes_cold_greeting_check(self):
+        prefix = "知夏，晚上好，"
+        # 后半句有内容即可，不必强行塞“想你/陪你”等词
+        self.assertEqual(
+            find_response_violations(
+                "知夏，晚上好，今天累不累？", "小星姐，晚上好啊", "dating",
+                history=[], greeting_prefix=prefix,
+            ),
+            [],
+        )
+        # 只有固定前缀/空后半句仍判冷问候
+        self.assertIn(
+            "dating_greeting_cold",
+            find_response_violations(
+                "知夏，晚上好，", "小星姐，晚上好啊", "dating",
+                history=[], greeting_prefix=prefix,
+            ),
+        )
+        self.assertIn(
+            "dating_greeting_cold",
+            find_response_violations(
+                "知夏，晚上好，嗯嗯。", "小星姐，晚上好啊", "dating",
+                history=[], greeting_prefix=prefix,
+            ),
+        )
+
+    def test_greeting_tail_fallback_by_hour_and_avoids_recent(self):
+        self.assertIn("早饭吃了没？", greeting_tail_pool(8))
+        self.assertIn("午饭吃了没？", greeting_tail_pool(12))
+        self.assertIn("下午忙不忙？", greeting_tail_pool(15))
+        self.assertIn("今天累不累？", greeting_tail_pool(20))
+        self.assertIn("这么晚还没睡呀？", greeting_tail_pool(2))
+        pool = greeting_tail_pool(20)
+        picked = pick_greeting_tail_fallback(20, 0, recent_texts=list(pool[:-1]))
+        self.assertEqual(picked, pool[-1])
 
 
 if __name__ == "__main__":
