@@ -202,6 +202,7 @@ npm test
 - [主动消息 / 惦记](docs/proactive-messages.md)
 - [温度恢复与退场尊重](docs/warmth-and-exit.md)
 - [全项目架构与数据流审计报告 V1.0](docs/architecture-audit-v1.0.md)
+- [下一阶段计划书 V1.1（待审核）](docs/next-phase-plan-v1.1.md)
 - [情绪系统 v1](docs/emotion.md)
 - [小星 Live2D 设定](docs/xiaoxing-live2d-spec.md)
 - [Live2D 模型接入说明](frontend/models/xiaoxing/README.md)
