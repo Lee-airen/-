@@ -931,8 +931,10 @@ class ChatEngine:
                 ),
             })
 
-        # 问好固定前缀：“用户名+问好+，”由系统输出，模型只写后半句（结合时间与小星口吻）。
-        greeting_prefix = self._greeting_prefix_for(user_id, user_message)
+        # 问好固定前缀：“用户名+问好+，”由系统输出；若问好与当前时间对不上，只输出“用户名，”，
+        # 不复读错误问好，后半句由模型结合实际时间自然反应。
+        greeting_prefix = self._greeting_prefix_for(user_id, user_message, now=now_sh)
+        greeting_mismatch = bool(greeting_prefix) and self._greeting_time_mismatch(user_message, now_sh)
 
         # 把逐轮表达策略放在最靠近当前用户消息的位置，优先级高于前文的背景描述。
         response_policy = build_turn_response_policy(
@@ -945,6 +947,7 @@ class ChatEngine:
             handoff_hint=handoff_hint,
             previous_status=relationship_update.get("previous_status"),
             greeting_prefix=greeting_prefix or None,
+            greeting_mismatch=greeting_mismatch,
         )
         if response_policy:
             messages.append({"role": "system", "content": response_policy})
@@ -965,6 +968,7 @@ class ChatEngine:
             "grounding_text": "\n".join(grounding_parts),
             "handoff_hint": handoff_hint or "",
             "greeting_prefix": greeting_prefix or "",
+            "greeting_mismatch": greeting_mismatch,
         }
         return messages
 
@@ -1107,20 +1111,42 @@ class ChatEngine:
                 pass
         return "知夏"
 
-    def _greeting_prefix_for(self, user_id: str, user_message: str) -> str:
-        """纯问好（不含“在吗”式喊人）返回固定前缀“用户名，问好，”，否则返回空串。"""
+    def _greeting_prefix_for(self, user_id: str, user_message: str, now=None) -> str:
+        """
+        纯问好（不含“在吗”式喊人）返回固定前缀：
+        - 问好与当前时间对得上（或中性问好）：返回“用户名，问好，”；
+        - 问好与当前时间对不上（如晚上说早安/中午好）：不复读错误问好，只返回“用户名，”，
+          后半句由模型结合实际时间自然反应（“知夏，都晚上九点半了，你这‘中午好’是从哪来的呀…”）。
+        """
         if not user_message or is_ping_message(user_message) or not is_greeting_message(user_message):
             return ""
-        return build_greeting_prefix(self._user_display_name(user_id), user_message)
+        name = self._user_display_name(user_id)
+        now_dt = now or datetime.now().astimezone()
+        if self._greeting_time_mismatch(user_message, now_dt):
+            return f"{name}，"
+        return build_greeting_prefix(name, user_message)
 
     @staticmethod
-    def _clean_greeting_tail(text: str, greeting_prefix: str, user_message: str) -> str:
+    def _clean_greeting_tail(text: str, greeting_prefix: str, user_message: str, mismatch: bool = False) -> str:
         """模型有时会复读“知夏，晚上好，……”开头；这里把前缀/称呼/问好剥掉，只留后半句。"""
         tail = (text or "").strip()
         if not tail:
             return ""
         name = greeting_prefix.split("，", 1)[0] if "，" in greeting_prefix else ""
         word = extract_greeting_word(user_message)
+        if mismatch:
+            # 时段不一致时前缀只有“用户名，”，模型不应复读错误问好；剥掉可能复读的用户名/错误问好
+            for _ in range(3):
+                if name and tail.startswith(name):
+                    rest = tail[len(name):].lstrip()
+                    if not rest or rest[0] in "，,。.!！?？…、：: ":
+                        tail = rest.lstrip("，,。.!！?？…、：: ")
+                        continue
+                if word and tail.startswith(word):
+                    tail = tail[len(word):].lstrip("，,。.!！?？…、：: ")
+                    continue
+                break
+            return tail.strip()
         prefixes = [p for p in (
             greeting_prefix,
             f"{name}，{word}" if name and word else "",
@@ -1193,8 +1219,10 @@ class ChatEngine:
         now = now or datetime.now().astimezone()
         fallback_tail = self._greeting_fallback_tail(now, user_id, user_message)
 
+        mismatch = self._greeting_time_mismatch(user_message, now)
+
         def build_full(raw_text: str) -> str:
-            tail = self._clean_greeting_tail(raw_text, greeting_prefix, user_message)
+            tail = self._clean_greeting_tail(raw_text, greeting_prefix, user_message, mismatch=mismatch)
             return f"{greeting_prefix}{tail}" if tail else ""
 
         def call_model(msgs: list, temperature=None) -> str:
@@ -1218,6 +1246,11 @@ class ChatEngine:
                     f"\n- 注意：开头“{greeting_prefix}”已由系统固定输出，你只输出它后面那一句，"
                     "不要重复用户名和问好，不要写两行。"
                 )
+                if mismatch:
+                    instruction += (
+                        f"\n- 知夏的问好和当前时间对不上：不要复读“{extract_greeting_word(user_message)}”，"
+                        "直接结合实际时间自然点出来（现在几点、是不是睡糊涂/刚醒/忙忘了）。"
+                    )
                 retry_messages = list(messages[:-1]) + [
                     {"role": "system", "content": instruction},
                     messages[-1],

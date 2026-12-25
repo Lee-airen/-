@@ -592,10 +592,28 @@ class GreetingPrefixTests(unittest.TestCase):
         self.assertIn("只输出后半句", policy)
         self.assertIn("不要重复用户名和问好", policy)
         self.assertNotIn("知夏，来啦", policy)
-        # 时段不一致：不能假装没看见，要结合实际时间自然反应（可调侃，不说教），且不照抄历史
-        self.assertIn("不要假装没看见", policy)
+        # 正常时段一致分支：要求不照抄历史，不再提“纠正时间差”
         self.assertIn("不要照抄历史里你上一轮说过的句子", policy)
         self.assertNotIn("不要纠正时间差", policy)
+
+    def test_mismatch_policy_does_not_echo_wrong_greeting(self):
+        policy = build_turn_response_policy(
+            "小星姐，中午好啊", "dating", history=[],
+            greeting_prefix="知夏，", greeting_mismatch=True,
+        )
+        self.assertIn("他的问好和当前时间对不上", policy)
+        self.assertIn("本轮开头固定只输出“知夏，”", policy)
+        self.assertIn("不要复读他的错误问好（不要写“中午好”）", policy)
+        self.assertIn("不要照抄历史里你上一轮说过的句子", policy)
+        self.assertNotIn("本轮开头固定由系统输出“知夏，中午好，”", policy)
+        # 前缀只有“知夏，”+ 非空后半句 → 通过恋人问候防冷检查
+        self.assertEqual(
+            find_response_violations(
+                "知夏，都晚上九点半了，你这“中午好”是从哪来的呀？", "中午好", "dating",
+                history=[], greeting_prefix="知夏，",
+            ),
+            [],
+        )
 
     def test_fixed_prefix_with_nonempty_tail_passes_cold_greeting_check(self):
         prefix = "知夏，晚上好，"

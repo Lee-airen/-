@@ -242,6 +242,7 @@ def build_turn_response_policy(
     handoff_hint: Optional[str] = None,
     previous_status: Optional[str] = None,
     greeting_prefix: Optional[str] = None,
+    greeting_mismatch: bool = False,
 ) -> Optional[str]:
     """生成本轮附加在系统消息末尾的表达策略；冷却中只保留事实边界。"""
     if not (user_message or "").strip():
@@ -292,15 +293,23 @@ def build_turn_response_policy(
             "像这样：“怎么这么客气。你又没打扰到我，有事就先去忙吧。”或“好，那你先去忙，下次再聊。”"
         )
     elif greeting:
-        if greeting_prefix:
+        if greeting_prefix and greeting_mismatch:
+            wrong_word = extract_greeting_word(user_message)
+            lines.append(
+                f"- 知夏在向你问好，但他的问好和当前时间对不上（现在是另一个时段）。"
+                f"本轮开头固定只输出“{greeting_prefix}”，不要复读他的错误问好（不要写“{wrong_word}”）；"
+                "你只接后面那一句（1 句、不超过 22 字）：结合实际时间自然反应，可以轻轻调侃或关心"
+                "（提一句现在几点、问他是不是睡糊涂或刚醒，或关心他是不是忙忘了时间），"
+                "但别用说教口气纠正他，也不要照抄历史里你上一轮说过的句子。"
+                "只输出后半句，像这样：“都晚上九点半了，你这‘中午好’是从哪来的呀，今天忙糊涂了？”"
+            )
+        elif greeting_prefix:
             lines.append(
                 f"- 知夏在向你问好。别做礼貌的问候复读机：本轮开头固定由系统输出“{greeting_prefix}”，"
                 "你只接后面那一句（1 句、不超过 22 字）：结合当前时间和此刻状态，用小星的口吻自然关心或惦记他"
                 "（比如今天累不累、饭吃了没、还没睡呀），带一点真实的惦记、想他或贴近的关心；"
                 "不要重复用户名和问好，不要另起称呼，不要长篇大论，最多一个问句，也别机械套模板。"
-                "若知夏的问好与当前时间不一致（比如晚上说早安/中午好），不要假装没看见：结合实际时间自然反应，"
-                "可以轻轻调侃或关心（提一句现在几点、问他是不是睡糊涂或刚醒，或关心他是不是忙忘了时间），"
-                "但别用说教口气纠正他。每轮只按这一轮的问好和时间回应，不要照抄历史里你上一轮说过的句子。"
+                "每轮只按这一轮的问好和时间回应，不要照抄历史里你上一轮说过的句子。"
                 "若本轮有跨会话接续提示，可以顺口接一句。只输出后半句，像这样：“今天累不累？”或“晚饭吃了没，别又凑合。”"
             )
         else:

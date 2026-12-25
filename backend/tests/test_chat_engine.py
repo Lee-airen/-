@@ -77,6 +77,23 @@ class ChatEngineTests(unittest.TestCase):
             "reason": "test default: do not change",
         }
 
+    def _freeze_time(self, hour, minute=0):
+        """把 chat_engine 里的 datetime.now() 固定到 2026-12-25 的指定时刻（上海），避免问好测试随时钟漂。"""
+        from zoneinfo import ZoneInfo
+        fixed = datetime(2026, 12, 25, hour, minute, tzinfo=ZoneInfo("Asia/Shanghai"))
+
+        class _FixedDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed if tz is None else fixed.astimezone(tz)
+
+        patcher = mock.patch("chat_engine.datetime", _FixedDatetime)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _freeze_night(self):
+        self._freeze_time(21, 30)
+
     def _seed_history(self, pairs, start_pair=0):
         for i in range(pairs):
             n = start_pair + i
@@ -1018,6 +1035,7 @@ class ChatEngineTests(unittest.TestCase):
         )
 
     def test_greeting_gets_dating_style_policy_and_fits_reduced_budget(self):
+        self._freeze_time(12, 0)  # 中午问中午好：时段对得上，走正常固定前缀分支
         self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
         messages = self.engine._build_messages("u1", "小星姐，中午好啊")
         policy = self._last_system_message(messages)
@@ -1069,6 +1087,7 @@ class ChatEngineTests(unittest.TestCase):
     # ===== 生成后高置信自检与一次定向重写 =====
 
     def test_greeting_uses_fixed_prefix_and_model_tail(self):
+        self._freeze_night()
         self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
         with mock.patch.object(
             self.engine.client.chat.completions,
@@ -1133,6 +1152,7 @@ class ChatEngineTests(unittest.TestCase):
         self.assertEqual(self.engine._get_history("u1")[-1]["content"], safe)
 
     def test_greeting_falls_back_to_time_tail_when_model_empty(self):
+        self._freeze_night()
         self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
         with mock.patch.object(
             self.engine.client.chat.completions,
@@ -1169,6 +1189,7 @@ class ChatEngineTests(unittest.TestCase):
         self.assertNotIn(reply, last["content"])       # 模型上下文不再暴露模板原文
         self.assertIn("兜底", last["content"])
     def test_greeting_stream_yields_fixed_prefix_and_model_tail(self):
+        self._freeze_night()
         self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
         with mock.patch.object(
             self.engine.client.chat.completions,
@@ -1184,6 +1205,7 @@ class ChatEngineTests(unittest.TestCase):
         self.assertEqual(self.engine._get_history("u1")[-1]["content"], reply)
 
     def test_greeting_prefix_uses_name_from_memory(self):
+        self._freeze_night()
         self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
         self.engine.memory_manager.set_single_fact("u1", "name", "林知夏")
         with mock.patch.object(
@@ -1210,48 +1232,65 @@ class ChatEngineTests(unittest.TestCase):
         # 中性问好不判断时段
         self.assertFalse(self.engine._greeting_time_mismatch("hello", night))
 
-    def test_mismatched_greeting_tail_points_out_time_naturally(self):
-        from zoneinfo import ZoneInfo
-        tz = ZoneInfo("Asia/Shanghai")
-        night = datetime(2026, 12, 25, 21, 30, tzinfo=tz)
+    def test_mismatched_greeting_omits_wrong_greeting_and_points_out_time(self):
+        self._freeze_night()
         self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
-        messages = self.engine._build_messages("u1", "早安")
+        messages = self.engine._build_messages("u1", "中午好")
         prefix = self.engine._turn_meta["u1"]["greeting_prefix"]
-        self.assertEqual(prefix, "知夏，早安，")
-        # 模型正常结合时间自然反应（不假装没看见，也不说教）
+        self.assertEqual(prefix, "知夏，")  # 不复读错误问好，只留用户名
+        self.assertTrue(self.engine._turn_meta["u1"]["greeting_mismatch"])
+
+        # 模型自然结合时间点出：开头只有“知夏，”，没有“中午好”
         with mock.patch.object(
             self.engine.client.chat.completions,
             "create",
-            return_value=summary_response("现在都晚上九点半了，你是不是睡糊涂啦？"),
+            return_value=summary_response("都晚上九点半了，你这“中午好”是从哪来的呀，今天忙糊涂了？"),
         ) as create:
-            reply, used_fallback = self.engine._generate_greeting_reply(
-                "u1", "早安", prefix, messages, now=night
-            )
+            reply, used_fallback = self.engine._generate_greeting_reply("u1", "中午好", prefix, messages)
         self.assertFalse(used_fallback)
-        self.assertEqual(reply, "知夏，早安，现在都晚上九点半了，你是不是睡糊涂啦？")
+        self.assertEqual(reply, "知夏，都晚上九点半了，你这“中午好”是从哪来的呀，今天忙糊涂了？")
+        self.assertTrue(reply.startswith("知夏，都晚上"))
+        self.assertNotIn("知夏，中午好", reply)
         self.assertEqual(create.call_count, 1)
-        # 模型失败/空回复时，兜底也点出时间差，不硬套“今天累不累”
+
+        # 模型若复读“知夏，中午好，……”会被剥掉
+        with mock.patch.object(
+            self.engine.client.chat.completions,
+            "create",
+            return_value=summary_response("知夏，中午好，现在都晚上九点半了，你是不是睡糊涂啦？"),
+        ):
+            reply, used_fallback = self.engine._generate_greeting_reply("u1", "中午好", prefix, messages)
+        self.assertEqual(reply, "知夏，现在都晚上九点半了，你是不是睡糊涂啦？")
+        self.assertNotIn("中午好", reply)
+
+        # 模型失败/空回复时兜底也不带错误问好，并点出时间差
         with mock.patch.object(
             self.engine.client.chat.completions,
             "create",
             side_effect=[summary_response(""), summary_response("")],
         ):
-            reply, used_fallback = self.engine._generate_greeting_reply(
-                "u1", "早安", prefix, messages, now=night
-            )
+            reply, used_fallback = self.engine._generate_greeting_reply("u1", "中午好", prefix, messages)
         self.assertTrue(used_fallback)
-        self.assertTrue(reply.startswith("知夏，早安，"))
-        self.assertIn("现在都", reply)
+        self.assertTrue(reply.startswith("知夏，现在都"))
+        self.assertNotIn("中午好", reply)
         self.assertIn("睡糊涂", reply)
-
-    def test_ping_message_does_not_use_greeting_prefix(self):
+    def test_greeting_prefix_helper_handles_ping_and_mismatch(self):
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo("Asia/Shanghai")
+        night = datetime(2026, 12, 25, 21, 30, tzinfo=tz)
+        morning = datetime(2026, 12, 25, 8, 0, tzinfo=tz)
         self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
-        self.assertFalse(self.engine._greeting_prefix_for("u1", "在吗"))
-        self.assertFalse(self.engine._greeting_prefix_for("u1", "在吗在吗"))
-        self.assertEqual(self.engine._greeting_prefix_for("u1", "小星姐，晚上好啊"), "知夏，晚上好，")
-        self.assertEqual(self.engine._greeting_prefix_for("u1", "早安"), "知夏，早安，")
-        self.assertEqual(self.engine._greeting_prefix_for("u1", "hello"), "知夏，你好，")
-
+        # 在吗只是喊人，不走固定问好
+        self.assertFalse(self.engine._greeting_prefix_for("u1", "在吗", now=night))
+        self.assertFalse(self.engine._greeting_prefix_for("u1", "在吗在吗", now=night))
+        # 时间对得上：用户名+问好+
+        self.assertEqual(self.engine._greeting_prefix_for("u1", "小星姐，晚上好啊", now=night), "知夏，晚上好，")
+        self.assertEqual(self.engine._greeting_prefix_for("u1", "早安", now=morning), "知夏，早安，")
+        # 时间对不上：只留用户名，不复读错误问好
+        self.assertEqual(self.engine._greeting_prefix_for("u1", "早安", now=night), "知夏，")
+        self.assertEqual(self.engine._greeting_prefix_for("u1", "小星姐，中午好啊", now=night), "知夏，")
+        # 中性问好不受时段影响
+        self.assertEqual(self.engine._greeting_prefix_for("u1", "hello", now=night), "知夏，你好，")
     def test_legacy_fallback_line_without_source_is_hidden_too(self):
         self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
         self.engine._commit_assistant_history("u1", "知夏，看到你，我忍不住开心起来。")
@@ -1627,6 +1666,7 @@ class ChatEngineTests(unittest.TestCase):
 
     def test_greeting_prefix_tail_prompt_keeps_session_handoff_hint(self):
         """固定问好模式下，后半句提示词仍带上“上次聊到哪”，让模型能自然接上旧事。"""
+        self._freeze_night()
         self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
         self.engine._commit_history("u1", "我明天要去参加活动", "活动怎么样，还顺利吗？")
         for item in self.engine._get_history("u1"):
