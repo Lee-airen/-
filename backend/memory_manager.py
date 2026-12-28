@@ -225,6 +225,22 @@ def _recorded_at_iso(ts: float) -> str:
     return datetime.fromtimestamp(float(ts)).astimezone().isoformat(timespec="seconds")
 
 
+def _metadata(fact):
+    slot = fact["slot"]
+    origin = fact.get("origin", ORIGIN_LEGACY)
+    source = {ORIGIN_USER_MESSAGE: "user_stated", ORIGIN_USER_REPLY: "user_stated",
+              ORIGIN_LLM: "model_inferred", ORIGIN_SYSTEM_AUTO: "imported"}.get(origin, "unknown")
+    kind = {"goal": "goal", "hobby": "preference", "dislike": "preference",
+            "recent_event": "timed_event", "agreement": "agreement"}.get(slot, "stable_fact")
+    if slot == "agreement" and re.search("告诉你|给你看|跟你说|和你说", fact["value"]):
+        kind = "follow_up"
+    return dict(value=fact["value"], fact_source=fact.get("fact_source", source),
+                confidence=fact.get("confidence", "medium" if source == "unknown" else "high"),
+                created_at=fact.get("created_at", fact["ts"]), updated_at=fact["ts"],
+                valid_until=fact.get("expires_at"), memory_type=kind,
+                status=fact.get("status", "active"), opt_out=fact.get("opt_out"))
+
+
 def _format_memory(fact):
     label = SLOT_LABELS.get(fact["slot"], "信息")
     if fact.get("reference_date"):
@@ -440,6 +456,7 @@ class MemoryManager:
         self._lock = threading.RLock()
 
         # 结构化事实层：{user_id: [ {id, slot, value, raw, ts, origin, recorded_at}, ... ]}
+        self._archive = {}
         self._deleted = {}
         self._epochs = {}
         self._users: dict[str, list[dict]] = {}
@@ -525,6 +542,7 @@ class MemoryManager:
         try:
             with open(self._store_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
+            self._archive = data.get("archive", {})
             self._deleted = data.get("deleted", {})
             users = data.get("users", {})
             if isinstance(users, dict):
@@ -572,7 +590,10 @@ class MemoryManager:
             "origin": origin,
             "recorded_at": recorded_at,
         }
-        expires_at = item.get("expires_at")
+        for key in ("created_at", "fact_source", "confidence", "status", "opt_out", "deleted_at", "sensitivity"):
+            if key in item:
+                fact[key] = item[key]
+        expires_at = item.get("expires_at", item.get("valid_until"))
         if isinstance(expires_at, (int, float)):
             fact["expires_at"] = float(expires_at)
         if re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(item.get("reference_date", ""))):
@@ -591,7 +612,7 @@ class MemoryManager:
         return [f for f in facts if not self._is_expired(f, now)]
 
     def _save(self):
-        payload = {"version": MEMORY_STORE_VERSION, "users": self._users, "deleted": self._deleted}
+        payload = {"version": MEMORY_STORE_VERSION, "users": self._users, "deleted": self._deleted, "archive": self._archive}
         tmp = self._store_path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False, indent=2)
@@ -634,6 +655,13 @@ class MemoryManager:
                     return False
         return True
 
+    def _archive_replaced(self, uid, previous, replacement):
+        corrected = re.search(r"记错|说错|更正|纠正|弄错|搞错", replacement.get("raw", ""))
+        status = "corrected" if corrected else "superseded"
+        row = dict(previous, status=status, replaced_at=replacement["ts"])
+        row[status + "_by"] = replacement["id"]
+        self._archive.setdefault(uid, []).append(row)
+
     def _mark(self, uid, fact):
         value = privacy.canonical(fact["slot"], fact["value"])
         marks = self._deleted.setdefault(uid, [])
@@ -654,7 +682,7 @@ class MemoryManager:
         with self._lock:
             self._epochs[uid] = self.epoch(uid) + 1
             removed = []
-            for fact in self._users.get(uid, []):
+            for fact in self._users.get(uid, []) + self._archive.get(uid, []):
                 slot, value = fact["slot"], fact["value"]
                 if slot == "year":
                     continue
@@ -674,6 +702,8 @@ class MemoryManager:
             return len(removed)
 
     def _redact_evidence(self, uid):
+        self._archive[uid] = [f for f in self._archive.get(uid, [])
+                              if not self.suppressed(uid, f["value"]) and not self.suppressed(uid, f.get("raw", ""))]
         for fact in self._users.get(uid, []):
             if self.suppressed(uid, fact.get("raw", "")):
                 fact["raw"] = fact["value"]
@@ -699,7 +729,9 @@ class MemoryManager:
         # Do not silently erase pre-upgrade data on the next unrelated save.
         inactive_ids = {m["memory_id"] for m in self._deleted.get(uid, [])}
         return [f for f in self._prune_expired(self._users.get(uid, []))
-                if f["id"] not in inactive_ids
+                if f["id"] not in inactive_ids and f.get("status", "active") == "active"
+                and not f.get("deleted_at") and not f.get("opt_out")
+                and f.get("sensitivity", "normal") == "normal" and f.get("confidence") != "low"
                 and not privacy.blocked(f.get("raw")) and not privacy.blocked(f["value"])
                 and not privacy.invalid_place(f["slot"], f["value"])]
 
@@ -753,6 +785,8 @@ class MemoryManager:
                 "origin": origin,
                 "recorded_at": _recorded_at_iso(stamp),
             })
+            if current:
+                self._archive_replaced(user_id, current, facts[-1])
             self._users[user_id] = facts
             self._redact_evidence(user_id)
             self._save()
@@ -781,16 +815,18 @@ class MemoryManager:
 
     # ---------- 写入 ----------
 
-    def _apply_fact(self, facts: list, slot: str, value: str, raw: str,
+    def _apply_fact(self, user_id, facts: list, slot: str, value: str, raw: str,
                     origin: str, stamp: float, expires_at: Optional[float] = None,
                     reference_date=None) -> tuple:
         """把一条事实合并进 facts 列表（原地修改），返回 (新增条数, 是否有变化)。"""
+        previous = []
         changed = False
         # 只对明确等价的值做互斥纠正。
         key = privacy.canonical(slot, value)
         opposite = _SLOT_OPPOSITES.get(slot)
         if opposite:
             before = len(facts)
+            previous = [f for f in facts if f["slot"] == opposite and privacy.canonical(opposite, f["value"]) == key]
             facts[:] = [
                 f for f in facts
                 if not (f["slot"] == opposite and privacy.canonical(opposite, f["value"]) == key)
@@ -803,6 +839,7 @@ class MemoryManager:
         if existing is not None:
             # 同值：如果这次带了更晚的过期时间（例如考试改期），刷新有效期与原话
             if expires_at and float(expires_at) > float(existing.get("expires_at") or 0):
+                existing.setdefault("created_at", existing["ts"])
                 existing["expires_at"] = float(expires_at)
                 existing["raw"] = raw or existing.get("raw", "")
                 existing["recorded_at"] = _recorded_at_iso(stamp)
@@ -815,6 +852,7 @@ class MemoryManager:
         # 单值槽位覆盖旧值；多值槽位只追加，不清空其他兴趣。
         if slot in SINGLE_VALUE_SLOTS:
             before = len(facts)
+            previous = [f for f in facts if f["slot"] == slot]
             facts[:] = [f for f in facts if f["slot"] != slot]
             if len(facts) != before:
                 changed = True
@@ -832,6 +870,8 @@ class MemoryManager:
             record["expires_at"] = float(expires_at)
         if reference_date:
             record["reference_date"] = reference_date
+        for old in previous:
+            self._archive_replaced(user_id, old, record)
         facts.append(record)
         return 1, True
 
@@ -855,7 +895,7 @@ class MemoryManager:
                     if not self._allowed(user_id, slot, value, content):
                         continue
                     count, did_change = self._apply_fact(
-                        facts, slot, value, content, ORIGIN_USER_MESSAGE, stamp
+                        user_id, facts, slot, value, content, ORIGIN_USER_MESSAGE, stamp
                     )
                     added += count
                     changed = changed or did_change
@@ -900,7 +940,7 @@ class MemoryManager:
                         and 0 < reference_ts <= stamp):
                     reference_date = datetime.fromtimestamp(reference_ts, ZoneInfo("Asia/Shanghai")).date().isoformat()
                 count, did_change = self._apply_fact(
-                    current, slot, value, raw or value, ORIGIN_LLM, stamp, expires_at, reference_date
+                    user_id, current, slot, value, raw or value, ORIGIN_LLM, stamp, expires_at, reference_date
                 )
                 added += count
                 changed = changed or did_change
@@ -992,6 +1032,7 @@ class MemoryManager:
                 "memory": _format_memory(f),
                 "slot": f["slot"],
                 "source": "fact",
+                **_metadata(f),
                 "origin": f.get("origin", ORIGIN_LEGACY),
                 "recorded_at": f.get("recorded_at") or _recorded_at_iso(f.get("ts", time.time())),
                 "evidence": f.get("raw", ""),
@@ -1012,7 +1053,8 @@ class MemoryManager:
                             "id": str(item.get("id", "")),
                             "memory": memory,
                             "slot": "other",
-                            "source": "mem0",
+                            "source": "mem0", "value": memory, "fact_source": "imported",
+                            "updated_at": item.get("updated_at"), "memory_type": "semantic",
                         })
             except Exception as e:
                 print(f"[WARN] Mem0 读取失败（已用事实层结果）: {e}")
@@ -1050,6 +1092,10 @@ class MemoryManager:
     def clear_memories(self, user_id: str) -> dict:
         with self._lock:
             self._epochs[user_id] = self.epoch(user_id) + 1
+            for fact in self._users.get(user_id, []) + self._archive.get(user_id, []):
+                if fact["slot"] != "year":
+                    self._mark(user_id, fact)
+            self._archive.pop(user_id, None)
             self._users.pop(user_id, None)
             self._save()
 

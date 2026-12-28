@@ -160,6 +160,19 @@ class MemoryPrivacyTests(unittest.TestCase):
             e._build_messages("u", "我喜欢你，但这件事别记住")
             classify.assert_not_called()
 
+    def test_deletion_during_proactive_generation_discards_reply(self):
+        e = self.engine()
+        e.memory_manager.store_llm_facts("u", [dict(slot="agreement", value="下棋")])
+        item = e.get_memories("u")[0]
+        def delayed(**kwargs):
+            e.delete_memory("u", item["id"])
+            from types import SimpleNamespace
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="要下棋吗"))])
+        with patch.object(e.client.chat.completions, "create", side_effect=delayed):
+            result = e.generate_proactive_message("u", "followup", detail=item["memory"])
+        self.assertFalse(result["message"])
+        self.assertEqual(e._get_history("u"), [])
+
     def test_deletion_filters_source_when_value_was_paraphrased(self):
         e = self.engine()
         text = "下个周一要去参加公司的入职培训"

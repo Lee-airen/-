@@ -593,11 +593,13 @@
   });
 
   async function openMemories() {
+    const owner = userId;
     els.memoryMask.classList.remove('hidden');
     els.memoryList.innerHTML = '<div class="empty">加载中…</div>';
     try {
-      const res = await api('/api/memories/' + encodeURIComponent(userId));
+      const res = await api('/api/memories/' + encodeURIComponent(owner));
       const data = await res.json();
+      if (owner !== userId) return;
       const memories = Array.isArray(data.memories) ? data.memories : [];
       if (!memories.length) {
         els.memoryList.innerHTML = '<div class="empty">还没有记忆，聊聊天让小星记住你吧</div>';
@@ -612,9 +614,33 @@
         const meta = document.createElement('div');
         meta.className = 'mem-meta';
         const originMap = { user_message: '对话原话', user_reply: '追问补记', system_auto: '系统维护', legacy: '旧记录', llm_extract: '小模型补记' };
-        meta.textContent = (originMap[item.origin] || item.origin || '记忆') + (item.recorded_at ? ' · ' + String(item.recorded_at).slice(0, 10) : '');
+        const types = {stable_fact:'基本资料', preference:'偏好', goal:'目标', agreement:'约定',
+          timed_event:'近期事件', follow_up:'待跟进', semantic:'语义记忆'};
+        const date = typeof item.updated_at === 'number' ? new Date(item.updated_at * 1000) :
+          new Date(item.updated_at || item.recorded_at || '');
+        meta.textContent = [types[item.memory_type], originMap[item.origin] || item.source,
+          Number.isFinite(date.getTime()) ? '更新于 ' + date.toLocaleString('zh-CN') : ''].filter(Boolean).join(' · ');
         div.appendChild(text);
         div.appendChild(meta);
+        if (item.id) {
+          const remove = document.createElement('button');
+          remove.className = 'chip';
+          remove.textContent = '删除这条记忆';
+          remove.onclick = async () => {
+            if (owner !== userId || !confirm('删除这条记忆？聊天记录会保留。')) return;
+            remove.disabled = true;
+            try {
+              const response = await api('/api/memories/' + encodeURIComponent(owner) + '/' +
+                encodeURIComponent(item.id), { method: 'DELETE' });
+              if ((await response.json()).status !== 'ok') throw new Error();
+              await openMemories();
+            } catch {
+              remove.disabled = false;
+              alert('删除失败，请刷新后重试');
+            }
+          };
+          div.appendChild(remove);
+        }
         els.memoryList.appendChild(div);
       }
     } catch (error) {

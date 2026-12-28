@@ -47,7 +47,8 @@ from settings_store import SettingsStore
 from emotion_manager import EmotionManager
 import memory_privacy as privacy
 from fact_extractor import extract_facts_with_llm, memory_extraction_candidate
-from proactive_recall import build_proactive_recall_hint
+from proactive_recall import build_proactive_recall_hint, build_recall_hint, select_recall_fact
+from memory_context import build_memory_context
 from session_handoff import build_session_handoff_hint
 import random
 
@@ -880,24 +881,46 @@ class ChatEngine:
             relationship_update = self._maybe_update_relationship(
                 user_id, user_message, now=now_sh
             )
-        profile_card = self._build_user_profile_card(user_id, other_memories)
         user_turns = sum(
             1 for m in history if isinstance(m, dict) and m.get("role") == "user"
         ) + 1
-        recall_hint = self._proactive_recall_hint(
-            user_id,
-            user_message,
-            history=history,
-            other_memories=other_memories,
-            turn_count=user_turns,
-            boundary_cooldown=boundary_cooldown,
-        )
+        facts = []
+        if self.memory_manager:
+            try:
+                facts = self.memory_manager.get_all_memories(user_id)
+            except Exception as error:
+                print(f"[WARN] 记忆元数据不可用: {type(error).__name__}")
+        # 只接受当前仍可见的记录，不把已删除或在途的旧检索结果重新注入。
+        by_text = {row["memory"]: row for row in facts
+                   if isinstance(row, dict) and isinstance(row.get("memory"), str)}
+        retrieved = [by_text[text] for text in other_memories if text in by_text]
+        picked = select_recall_fact(list(by_text.values()), user_message, history=history, other_memories=other_memories,
+                                    turn_count=user_turns, boundary_cooldown=boundary_cooldown)
+        recall_candidate = None
+        if picked:
+            fact, reason = picked
+            recall_candidate = dict(fact, hint=build_recall_hint(fact, reason))
         handoff_hint = build_session_handoff_hint(
             history,
             now.timestamp(),
             user_message=user_message,
             boundary_cooldown=boundary_cooldown,
         )
+        context = build_memory_context(
+            user_message, now_sh, history, retrieved,
+            proactive_recall_candidate=recall_candidate,
+            session_handoff_candidate=handoff_hint,
+            relationship_status=relationship_update["status"], emotion=emotion_meta,
+        )
+        recall_hint, handoff_hint = context["recall_hint"], context["handoff_hint"]
+        profile_card = self._build_user_profile_card(user_id, [
+            row["line"] for row in context["selected"] if row["source_type"] == "structured"
+        ])
+        if context["selected"]:
+            profile_card += (
+                "记忆仅作参考，保留原有时间、归属和条件。各条独立，不可拼出新事实。"
+                "计划不代表已经完成，推断和来源未知的内容需先确认。\n"
+            )
         system_prompt = build_system_prompt(
             user_context=profile_card,
             current_hour=now_sh.hour,
@@ -912,6 +935,8 @@ class ChatEngine:
                 else None
             ),
         )
+        if context["diagnostics"]["quiet"]:
+            system_prompt += "\n本轮不要主动回顾旧事，尊重用户表达的话题边界。"
         if privacy.opt_out(user_message):
             system_prompt += (
                 f"\n本轮不写入长期记忆，已移除 {removed_count} 条匹配的结构化事实。"
@@ -921,6 +946,8 @@ class ChatEngine:
         elif privacy.blocked(user_message):
             system_prompt += "\n本轮不写入长期记忆。若对方要求记住，请说明隐私信息不能这样保存，不要复述凭据。"
         summary, recent_history = self._history_for_model(user_id)
+        if context["diagnostics"]["quiet"]:
+            summary = None
 
         messages = [{"role": "system", "content": system_prompt}]
 
@@ -1009,11 +1036,7 @@ class ChatEngine:
 
         # 加入当前用户消息
         messages.append({"role": "user", "content": user_message})
-        grounding_parts = [system_prompt]
-        if recall_hint:
-            grounding_parts.append(recall_hint)
-        if handoff_hint:
-            grounding_parts.append(handoff_hint)
+        grounding_parts = [system_prompt, *context["grounding_lines"]]
         self._turn_meta[user_id] = {
             "relationship_status": relationship_update["status"],
             "transition_changed": relationship_update["changed"],
@@ -1021,6 +1044,7 @@ class ChatEngine:
             # 只把固定档案/今日锚点/此刻参考/用户档案作为自身可引用事实证据，不含策略里的反例词；
             # 主动想起的旧事、上次聊到哪既然作为提示给了模型，也一并算作有出处的真实旧事。
             "grounding_text": "\n".join(grounding_parts),
+            "memory_context": context,
             "handoff_hint": handoff_hint or "",
             "greeting_prefix": greeting_prefix or "",
             "greeting_mismatch": greeting_mismatch,
@@ -1655,7 +1679,9 @@ class ChatEngine:
     def _build_proactive_messages(self, user_id: str, instruction: str, now_dt: datetime) -> list:
         now_sh = now_dt.astimezone(SHANGHAI_TZ)
         other_memories = self._get_other_memories(user_id, instruction)
-        profile_card = self._build_user_profile_card(user_id, other_memories)
+        candidates = [r for r in self.get_memories(user_id) if r.get("memory") in other_memories]
+        context = build_memory_context(instruction, now_sh, self._memory_history(user_id), candidates)
+        profile_card = self._build_user_profile_card(user_id, [r["line"] for r in context["selected"]])
         system_prompt = build_system_prompt(
             user_context=profile_card,
             current_hour=now_sh.hour,
@@ -1687,6 +1713,10 @@ class ChatEngine:
         now_dt = now or datetime.now().astimezone()
         if now_dt.tzinfo is None:
             now_dt = now_dt.replace(tzinfo=SHANGHAI_TZ)
+        manager = self.memory_manager
+        epoch = manager.epoch(user_id) if manager else None
+        if privacy.blocked(detail) or (manager and manager.suppressed(user_id, detail)):
+            return {"message": "", "kind": kind, "emotion": self.get_emotion(user_id)}
         instruction = self._proactive_instruction(kind, detail, window)
         messages = self._build_proactive_messages(user_id, instruction, now_dt)
         text = ""
@@ -1711,6 +1741,8 @@ class ChatEngine:
             text = text[:120].rstrip()
         if not text or any(bad in text for bad in ("作为AI", "作为人工智能", "系统提示", "记忆里")):
             text = self._proactive_fallback(kind, window)
+        if manager and manager.epoch(user_id) != epoch:
+            return {"message": "", "kind": kind, "emotion": self.get_emotion(user_id)}
         if text:
             source = "fallback" if text == self._proactive_fallback(kind, window) else None
             self._commit_assistant_history(user_id, text, source=source)

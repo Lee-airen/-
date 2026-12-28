@@ -98,6 +98,11 @@ const elements = {
 
 // ===== 工具函数 =====
 
+const MEMORY_TYPES = Object.freeze({
+  stable_fact: '基本资料', preference: '偏好', goal: '目标', agreement: '约定',
+  timed_event: '近期事件', follow_up: '待跟进', semantic: '语义记忆',
+});
+
 function formatMemoryRecordedAt(value) {
   const match = String(value || '').match(/^\d{4}-(\d{2})-(\d{2})T(\d{2}):(\d{2})/);
   return match ? `${match[1]}-${match[2]} ${match[3]}:${match[4]}` : '';
@@ -1078,12 +1083,12 @@ async function loadMemories() {
     const sourceEl = document.createElement('span');
     sourceEl.className = 'memory-meta-source';
     if (item.source === 'mem0') {
-      sourceEl.textContent = 'Mem0 语义';
+      sourceEl.textContent = ['Mem0 语义', item.updated_at && formatMemoryRecordedAt(item.updated_at)].filter(Boolean).join(' · ');
     } else {
       const provenance = [
-        '结构化事实',
+        MEMORY_TYPES[item.memory_type] || '结构化事实',
         MEMORY_ORIGIN_LABELS[item.origin] || '来源未知',
-        formatMemoryRecordedAt(item.recorded_at),
+        typeof item.updated_at === 'number' ? `更新于 ${formatExpiresAt(item.updated_at)}` : formatMemoryRecordedAt(item.recorded_at),
         item.expires_at ? `有效至 ${formatExpiresAt(item.expires_at)}` : '',
       ].filter(Boolean);
       sourceEl.textContent = provenance.join(' · ');
