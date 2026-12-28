@@ -45,6 +45,7 @@ from history_store import HistoryStore
 from summary_store import SummaryStore
 from settings_store import SettingsStore
 from emotion_manager import EmotionManager
+import memory_privacy as privacy
 from fact_extractor import extract_facts_with_llm, memory_extraction_candidate
 from proactive_recall import build_proactive_recall_hint
 from session_handoff import build_session_handoff_hint
@@ -477,6 +478,30 @@ class ChatEngine:
             self.histories[user_id] = self._history.load(user_id)
         return self.histories[user_id]
 
+    def _memory_history(self, user_id):
+        """Exclude protected turns and their replies without changing the UI history."""
+        visible = []
+        hide_reply = False
+        for row in self._get_history(user_id):
+            text = row.get("content", "")
+            hidden = privacy.blocked(text) or (
+                self.memory_manager and self.memory_manager.suppressed(user_id, text, at=row.get("ts"))
+            )
+            if row.get("role") == "user":
+                hide_reply = hidden
+            elif hide_reply:
+                hide_reply = False
+                continue
+            if not hidden:
+                visible.append(row)
+        return visible
+
+    def _invalidate_derived(self, user_id):
+        with self._summary_lock:
+            self._history_epoch[user_id] = self._history_epoch.get(user_id, 0) + 1
+            self._summary_store.clear(user_id)
+            self._turn_meta.pop(user_id, None)
+
     def _commit_history(self, user_id: str, user_message: str, reply: str, source: str = None):
         """把一轮对话写入短期历史：内存视图与磁盘同步更新"""
         history = self._get_history(user_id)
@@ -495,20 +520,19 @@ class ChatEngine:
         """清空短期上下文、临时边界冷却和小星心情；保留固定人设、关系进展与长期记忆。"""
         self.histories[user_id] = []
         self._history.clear(user_id)
-        self._summary_store.clear(user_id)
+        self._invalidate_derived(user_id)
         self.persona_state.reset(user_id)
         self.emotion_manager.reset(user_id)
-        # 让仍在后台生成的旧摘要失效，避免清空后又被写回
-        self._history_epoch[user_id] = self._history_epoch.get(user_id, 0) + 1
 
     # ===== 较早对话摘要 =====
 
     def _summary_state(self, user_id: str, history: list = None):
         """返回 (摘要信息, 尚未被摘要覆盖的原文消息)。"""
         if history is None:
-            history = self._get_history(user_id)
+            history = self._memory_history(user_id)
         info = self._summary_store.get(user_id)
-        if not info:
+        if (not info or privacy.blocked(info.get("summary"))
+                or (self.memory_manager and self.memory_manager.suppressed(user_id, info.get("summary", "")))):
             return None, list(history)
         covered_ts = info.get("covered_ts", 0.0)
         return info, [
@@ -560,7 +584,7 @@ class ChatEngine:
         不阻塞本轮回复：摘要生成期间，模型上下文继续用最近 40 条原文兜底，
         摘要完成后下一轮自动生效。
         """
-        history = self._get_history(user_id)
+        history = self._memory_history(user_id)
         _, pending = self._summary_state(user_id, history)
         if len(pending) < _SUMMARY_TRIGGER:
             return
@@ -580,7 +604,7 @@ class ChatEngine:
     def _run_summary_update(self, user_id: str):
         """同步执行一次滚动摘要更新；由后台线程调用，测试也可直接调用等待结果。"""
         epoch = self._history_epoch.get(user_id, 0)
-        history = self._get_history(user_id)
+        history = self._memory_history(user_id)
         info, pending = self._summary_state(user_id, history)
         if len(pending) < _SUMMARY_TRIGGER:
             return
@@ -594,16 +618,18 @@ class ChatEngine:
         covered_ts = batch[-1].get("ts")
         if not isinstance(covered_ts, (int, float)):
             return
-        if self._history_epoch.get(user_id, 0) != epoch:
-            # 摘要生成期间用户清空了历史，丢弃这次结果
-            return
-        self._summary_store.save(user_id, summary, covered_ts)
+        with self._summary_lock:
+            if self._history_epoch.get(user_id, 0) != epoch or privacy.blocked(summary):
+                return
+            if self.memory_manager and self.memory_manager.suppressed(user_id, summary):
+                return
+            self._summary_store.save(user_id, summary, covered_ts)
         print(f"  [SUM] 较早对话摘要已更新（合并 {len(batch)} 条）", flush=True)
 
     def _history_for_model(self, user_id: str):
         """返回 (摘要正文, 本轮要发送的原文消息)。"""
         self._maybe_update_summary(user_id)
-        history = self._get_history(user_id)
+        history = self._memory_history(user_id)
         info, pending = self._summary_state(user_id, history)
         if len(pending) >= _SUMMARY_TRIGGER:
             # 摘要失败时也不能让未摘要上下文无限增长；退回最近 40 条原文。
@@ -659,7 +685,7 @@ class ChatEngine:
         if not self.memory_manager:
             return None
 
-        history = self._get_history(user_id)
+        history = self._memory_history(user_id)
         if not history:
             return None
         last_assistant = history[-1]
@@ -674,9 +700,10 @@ class ChatEngine:
         city = _extract_city_reply(user_message)
         if not city:
             return None
-        self.memory_manager.set_single_fact(
+        if not self.memory_manager.set_single_fact(
             user_id, target_slot, city, raw=user_message, origin="user_reply"
-        )
+        ):
+            return None
         return target_slot, city
 
     def _build_user_profile_card(self, user_id: str, other_memories: list = None) -> str:
@@ -782,7 +809,7 @@ class ChatEngine:
         """
         current = self.relationship_state.get_status(user_id)
         unchanged = {"previous_status": current, "status": current, "changed": False}
-        if not relationship_event_candidate(current, user_message):
+        if privacy.opt_out(user_message) or not relationship_event_candidate(current, user_message):
             return unchanged
         try:
             decision = self._classify_relationship_event(current, user_message)
@@ -801,7 +828,7 @@ class ChatEngine:
             user_id,
             next_status,
             reason=reason,
-            evidence=user_message,
+            evidence="" if privacy.blocked(user_message) else user_message,
             now=now,
         )
         print(f"  [REL] 关系进展: user={user_id} {current} -> {next_status} ({reason})", flush=True)
@@ -814,12 +841,20 @@ class ChatEngine:
         self._sync_year_memory(user_id, now)
 
         # 优先从“先问城市再回答”的上下文中学习地点；其次接受本轮新说出的地点。
-        captured_place = self._maybe_capture_place(user_id, user_message)
-        if self.memory_manager:
-            self.memory_manager.remember_places_from_text(user_id, user_message)
+        captured_place = None
+        removed_count = 0
+        if privacy.opt_out(user_message) and self.memory_manager:
+            previous = next((m["content"] for m in reversed(self._get_history(user_id))
+                             if m.get("role") == "user"), "")
+            removed_count = self.memory_manager.forget(user_id, user_message, previous)
+            self._invalidate_derived(user_id)
+        elif not privacy.blocked(user_message):
+            captured_place = self._maybe_capture_place(user_id, user_message)
+            if self.memory_manager:
+                self.memory_manager.remember_places_from_text(user_id, user_message)
 
         other_memories = self._get_other_memories(user_id, user_message)
-        history = self._get_history(user_id)
+        history = self._memory_history(user_id)
         session_turns = self._count_session_user_turns(history, now.timestamp()) + 1
         emotion_meta = self.emotion_manager.prepare_turn(
             user_id,
@@ -877,6 +912,14 @@ class ChatEngine:
                 else None
             ),
         )
+        if privacy.opt_out(user_message):
+            system_prompt += (
+                f"\n本轮不写入长期记忆，已移除 {removed_count} 条匹配的结构化事实。"
+                "简短确认，不复述隐私。未匹配时不要声称已经删除，可请对方说明具体事项。"
+                "聊天记录仍保留，不要声称已清空。"
+            )
+        elif privacy.blocked(user_message):
+            system_prompt += "\n本轮不写入长期记忆。若对方要求记住，请说明隐私信息不能这样保存，不要复述凭据。"
         summary, recent_history = self._history_for_model(user_id)
 
         messages = [{"role": "system", "content": system_prompt}]
@@ -1017,7 +1060,7 @@ class ChatEngine:
             reply,
             user_message,
             relationship_status=meta.get("relationship_status", self.relationship_state.get_status(user_id)),
-            history=self._get_history(user_id),
+            history=self._memory_history(user_id),
             transition_changed=bool(meta.get("transition_changed", False)),
             boundary_cooldown=bool(meta.get("boundary_cooldown", False)),
             grounding_text=str(meta.get("grounding_text") or ""),
@@ -1477,7 +1520,7 @@ class ChatEngine:
 
     def _store_memory_sync(self, user_id: str, user_msg: str, bot_reply: str):
         """结构化长期事实同步写入本地 JSON；异常不影响本轮回复。"""
-        if not self.memory_manager:
+        if not self.memory_manager or privacy.blocked(user_msg):
             return
         messages = [
             {"role": "user", "content": user_msg},
@@ -1510,15 +1553,19 @@ class ChatEngine:
             existing_facts=[item.get("memory", "") for item in existing][:30],
         )
 
-    def _store_llm_facts_task(self, user_id: str, user_msg: str):
+    def _store_llm_facts_task(self, user_id: str, user_msg: str, epoch=None):
         """后台线程：小模型抽取补记长期记忆，失败只打日志不影响聊天。"""
         if not self.memory_manager:
             return
+        if privacy.blocked(user_msg):
+            return
+        if epoch is None:
+            epoch = self.memory_manager.epoch(user_id)
         try:
             facts = self._extract_memories_with_llm(user_id, user_msg)
             if not facts:
                 return
-            result = self.memory_manager.store_llm_facts(user_id, facts, raw=user_msg)
+            result = self.memory_manager.store_llm_facts(user_id, facts, raw=user_msg, epoch=epoch)
             if result.get("memories_added", 0) > 0:
                 print(f"  [MEM] 小模型补记记忆: +{result['memories_added']} 条", flush=True)
         except Exception as e:
@@ -1529,6 +1576,10 @@ class ChatEngine:
 
         两者都没触发时不创建线程，避免每轮都起线程。
         """
+        if (not self.memory_manager or privacy.blocked(user_msg)
+                or self.memory_manager.suppressed(user_id, user_msg)):
+            return
+        epoch = self.memory_manager.epoch(user_id)
         use_mem0 = bool(self.memory_manager and self.memory_manager.mode == "mem0")
         use_llm = bool(self.memory_manager and memory_extraction_candidate(user_msg))
         if not use_mem0 and not use_llm:
@@ -1544,14 +1595,14 @@ class ChatEngine:
                 try:
                     result = self.memory_manager.store_semantic(
                         user_id=user_id,
-                        messages=messages,
+                        messages=messages, epoch=epoch,
                     )
                     if result.get("status") == "error":
                         print("  [MEM] Mem0 语义写入失败，结构化事实已保存", flush=True)
                 except Exception as e:
                     print(f"  Mem0 语义写入失败: {e}", flush=True)
             if use_llm:
-                self._store_llm_facts_task(user_id, user_msg)
+                self._store_llm_facts_task(user_id, user_msg, epoch)
 
         thread = threading.Thread(target=_do_store, daemon=True)
         thread.start()
@@ -1686,7 +1737,10 @@ class ChatEngine:
     def delete_memory(self, user_id: str, memory_id: str) -> dict:
         """删除指定记忆"""
         if self.memory_manager:
-            return self.memory_manager.delete_memory(user_id, memory_id)
+            result = self.memory_manager.delete_memory(user_id, memory_id)
+            if result.get("status") == "ok":
+                self._invalidate_derived(user_id)
+            return result
         return {"status": "error", "message": "简易模式不支持删除"}
 
     def clear_memories(self, user_id: str) -> dict:

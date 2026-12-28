@@ -844,7 +844,10 @@ class ChatEngineTests(unittest.TestCase):
         entry = self.engine.relationship_state.get("u1")
         self.assertEqual(entry["status"], "dating")
         self.assertEqual(entry["reason"], "explicit_confession")
-        self.assertEqual(entry["evidence"], text)
+        # 关系进展保留，私密原话不再复制到关系状态文件。
+        self.assertEqual(entry["evidence"], "")
+        state_file = self.data_dir_path / "relationship_state.json"
+        self.assertNotIn(text, state_file.read_text(encoding="utf-8"))
         prompt = messages[0]["content"]
         self.assertIn("当前进展：**已确认心意，你们现在是彼此确认的恋人**", prompt)
         self.assertIn("这是知夏刚刚明确向你表达爱意的一轮", prompt)

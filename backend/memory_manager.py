@@ -14,6 +14,7 @@
 """
 
 import json
+import memory_privacy as privacy
 import os
 import re
 import threading
@@ -247,7 +248,7 @@ def _normalize_user_clause(clause: str) -> str:
 
 
 def _is_usable_value(value: str, slot: Optional[str] = None) -> bool:
-    if not value or value in _VALUE_STOPWORDS:
+    if not value or value in _VALUE_STOPWORDS or privacy.invalid_place(slot, value):
         return False
     if value.startswith(_VALUE_BLOCKED_PREFIXES):
         return False
@@ -350,6 +351,9 @@ def _extract_facts(message: str) -> list[tuple[str, str]]:
     Returns:
         [(slot, value), ...]，按消息中的出现顺序返回
     """
+    if privacy.blocked(message) or "开玩笑" in message:
+        return []
+    message = privacy.authorized_text(message)
     found = []
     subject_is_user = False
 
@@ -428,6 +432,8 @@ class MemoryManager:
         self._lock = threading.RLock()
 
         # 结构化事实层：{user_id: [ {id, slot, value, raw, ts, origin, recorded_at}, ... ]}
+        self._deleted = {}
+        self._epochs = {}
         self._users: dict[str, list[dict]] = {}
         self._load()
 
@@ -511,6 +517,7 @@ class MemoryManager:
         try:
             with open(self._store_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
+            self._deleted = data.get("deleted", {})
             users = data.get("users", {})
             if isinstance(users, dict):
                 normalized = {}
@@ -574,7 +581,7 @@ class MemoryManager:
         return [f for f in facts if not self._is_expired(f, now)]
 
     def _save(self):
-        payload = {"version": MEMORY_STORE_VERSION, "users": self._users}
+        payload = {"version": MEMORY_STORE_VERSION, "users": self._users, "deleted": self._deleted}
         tmp = self._store_path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False, indent=2)
@@ -584,10 +591,112 @@ class MemoryManager:
 
     # ---------- 单值事实（系统/地点） ----------
 
+    def epoch(self, uid):
+        with self._lock:
+            return self._epochs.get(uid, 0)
+
+    def suppressed(self, uid, text, *, at=None):
+        with self._lock:
+            for mark in self._deleted.get(uid, []):
+                authorized = mark.get("authorized_at")
+                if authorized and (at is None or at >= authorized):
+                    continue
+                if mark.get("evidence") == privacy.digest(text) or privacy.mentions(mark, text):
+                    return True
+            return False
+
+    def _allowed(self, uid, slot, value, raw):
+        if privacy.blocked(raw) or privacy.blocked(value) or privacy.invalid_place(slot, value):
+            return False
+        key = privacy.digest(privacy.canonical(slot, value))
+        for mark in self._deleted.get(uid, []):
+            if mark.get("authorized_at"):
+                continue
+            match = mark["slot"] == slot and mark["fingerprint"] == key
+            if raw and mark["slot"] == slot and mark.get("evidence") == privacy.digest(raw):
+                match = True
+            if mark["slot"] == "evidence":
+                match = mark["fingerprint"] in (privacy.digest(privacy.authorized_text(raw)), key)
+            if match:
+                if privacy.authorized_text(raw) != raw and value in raw:
+                    mark.update(authorized_at=time.time(), authorization="explicit_user_request")
+                else:
+                    return False
+        return True
+
+    def _mark(self, uid, fact):
+        value = privacy.canonical(fact["slot"], fact["value"])
+        marks = self._deleted.setdefault(uid, [])
+        fingerprint = privacy.digest(value)
+        if any(m["slot"] == fact["slot"] and m["fingerprint"] == fingerprint
+               and not m.get("authorized_at") for m in marks):
+            return
+        marks.append(dict(memory_id=fact.get("id") or uuid.uuid4().hex[:12],
+                          status="deleted", deleted_at=time.time(), reason="user_request",
+                          evidence=privacy.digest(fact.get("raw") or value),
+                          slot=fact["slot"], size=len(value), fingerprint=fingerprint))
+
+    def forget(self, uid, request, previous=""):
+        """Resolve exact facts only. An ambiguous request must not wipe unrelated facts."""
+        target = privacy.target(request, previous)
+        pairs = _extract_facts(target) if target else []
+        requested_slot = privacy.target_slot(target)
+        with self._lock:
+            self._epochs[uid] = self.epoch(uid) + 1
+            removed = []
+            for fact in self._users.get(uid, []):
+                slot, value = fact["slot"], fact["value"]
+                if slot == "year":
+                    continue
+                matched = any(slot == s and privacy.canonical(s, v) == privacy.canonical(slot, value)
+                              for s, v in pairs)
+                if target and (matched or slot == requested_slot or target in (value, fact.get("raw"))):
+                    self._mark(uid, fact)
+                    removed.append(fact)
+            for slot, value in pairs:
+                self._mark(uid, dict(slot=slot, value=value))
+            if target and not pairs and not removed and not requested_slot:
+                self._mark(uid, dict(slot="evidence", value=target))
+            self._users[uid] = [f for f in self._users.get(uid, []) if f not in removed]
+            self._redact_evidence(uid)
+            self._save()
+            self._purge_semantic(uid)
+            return len(removed)
+
+    def _redact_evidence(self, uid):
+        for fact in self._users.get(uid, []):
+            if self.suppressed(uid, fact.get("raw", "")):
+                fact["raw"] = fact["value"]
+
+    def _purge_semantic(self, uid):
+        if self._mem0 is None:
+            return
+        try:
+            for item in self._mem0.get_all(user_id=uid).get("results", []):
+                text = (item.get("memory") or "").strip()
+                # Only delete unambiguous matches. Derivative prose is hidden on read.
+                pairs = _extract_facts(text)
+                if any(not mark.get("authorized_at") and
+                       (mark["fingerprint"] == privacy.digest(text) or
+                        (len(pairs) == 1 and mark["slot"] == pairs[0][0] and
+                         mark["fingerprint"] == privacy.digest(privacy.canonical(*pairs[0]))))
+                       for mark in self._deleted.get(uid, [])):
+                    self._mem0.delete(memory_id=item["id"])
+        except Exception as exc:
+            print(f"[WARN] Mem0 删除未完成: {type(exc).__name__}")
+
+    def _visible_facts(self, uid):
+        # Do not silently erase pre-upgrade data on the next unrelated save.
+        inactive_ids = {m["memory_id"] for m in self._deleted.get(uid, [])}
+        return [f for f in self._prune_expired(self._users.get(uid, []))
+                if f["id"] not in inactive_ids
+                and not privacy.blocked(f.get("raw")) and not privacy.blocked(f["value"])
+                and not privacy.invalid_place(f["slot"], f["value"])]
+
     def get_slot_value(self, user_id: str, slot: str) -> Optional[str]:
         """返回指定槽位最新的一条值；没有或已过期则返回 None。"""
         with self._lock:
-            facts = self._prune_expired(list(self._users.get(user_id, [])))
+            facts = self._visible_facts(user_id)
         matches = [f for f in facts if f.get("slot") == slot]
         if not matches:
             return None
@@ -616,6 +725,8 @@ class MemoryManager:
             return False
 
         with self._lock:
+            if not self._allowed(user_id, slot, value, raw):
+                return False
             facts = self._users.setdefault(user_id, [])
             current = next((f for f in facts if f["slot"] == slot), None)
             if current and current.get("value") == value:
@@ -633,6 +744,7 @@ class MemoryManager:
                 "recorded_at": _recorded_at_iso(stamp),
             })
             self._users[user_id] = facts
+            self._redact_evidence(user_id)
             self._save()
             return True
 
@@ -663,18 +775,20 @@ class MemoryManager:
                     origin: str, stamp: float, expires_at: Optional[float] = None) -> tuple:
         """把一条事实合并进 facts 列表（原地修改），返回 (新增条数, 是否有变化)。"""
         changed = False
-        # “喜欢跑步”和“不喜欢跑步”互斥：只对完全相同的值做纠正。
+        # 只对明确等价的值做互斥纠正。
+        key = privacy.canonical(slot, value)
         opposite = _SLOT_OPPOSITES.get(slot)
         if opposite:
             before = len(facts)
             facts[:] = [
                 f for f in facts
-                if not (f["slot"] == opposite and f["value"] == value)
+                if not (f["slot"] == opposite and privacy.canonical(opposite, f["value"]) == key)
             ]
             if len(facts) != before:
                 changed = True
 
-        existing = next((f for f in facts if f["slot"] == slot and f["value"] == value), None)
+        existing = next((f for f in facts if f["slot"] == slot
+                         and privacy.canonical(slot, f["value"]) == key), None)
         if existing is not None:
             # 同值：如果这次带了更晚的过期时间（例如考试改期），刷新有效期与原话
             if expires_at and float(expires_at) > float(existing.get("expires_at") or 0):
@@ -717,8 +831,14 @@ class MemoryManager:
                 if msg.get("role") != "user":
                     continue
                 content = msg.get("content") or ""
+                if privacy.opt_out(content):
+                    self.forget(user_id, content)
+                    facts = self._users[user_id]
+                    continue
                 stamp = time.time()
                 for slot, value in _extract_facts(content):
+                    if not self._allowed(user_id, slot, value, content):
+                        continue
                     count, did_change = self._apply_fact(
                         facts, slot, value, content, ORIGIN_USER_MESSAGE, stamp
                     )
@@ -730,11 +850,12 @@ class MemoryManager:
             facts = self._prune_expired(facts)
             self._users[user_id] = facts
             if changed:
+                self._redact_evidence(user_id)
                 self._save()
 
         return {"status": "ok", "memories_added": added}
 
-    def store_llm_facts(self, user_id: str, facts: list, raw: str = "") -> dict:
+    def store_llm_facts(self, user_id: str, facts: list, raw: str = "", *, epoch=None) -> dict:
         """写入小模型抽取的事实（只含 high 置信），与规则层共用去重/覆盖规则。
 
         facts: [{"slot": "...", "value": "...", "expires_at": 可选时间戳}]
@@ -743,6 +864,8 @@ class MemoryManager:
         changed = False
         stamp = time.time()
         with self._lock:
+            if epoch is not None and epoch != self.epoch(user_id):
+                return {"status": "suppressed", "memories_added": 0}
             current = self._prune_expired(self._users.setdefault(user_id, []))
             for item in facts or []:
                 if not isinstance(item, dict):
@@ -751,7 +874,7 @@ class MemoryManager:
                 value = _clean_value(item.get("value"))
                 if slot not in SLOT_LABELS or slot == "year" or not value:
                     continue
-                if not _is_usable_value(value, slot):
+                if not _is_usable_value(value, slot) or not self._allowed(user_id, slot, value, raw):
                     continue
                 expires_at = item.get("expires_at")
                 if not isinstance(expires_at, (int, float)):
@@ -767,16 +890,22 @@ class MemoryManager:
             current = self._prune_expired(current)
             self._users[user_id] = current
             if changed:
+                self._redact_evidence(user_id)
                 self._save()
 
         return {"status": "ok", "memories_added": added}
 
-    def store_semantic(self, user_id: str, messages: list[dict]) -> dict:
+    def store_semantic(self, user_id: str, messages: list[dict], *, epoch=None) -> dict:
         """只写入可选的 Mem0 语义层；未启用时直接跳过。"""
         if self._mem0 is None:
             return {"status": "skipped", "memories_added": 0}
         try:
-            self._mem0.add(messages=messages, user_id=user_id)
+            with self._lock:
+                if ((epoch is not None and epoch != self.epoch(user_id)) or
+                        any(privacy.blocked(m.get("content")) or self.suppressed(user_id, m.get("content", ""))
+                            for m in messages)):
+                    return {"status": "skipped", "memories_added": 0}
+                self._mem0.add(messages=messages, user_id=user_id)
         except Exception as e:
             print(f"[WARN] Mem0 写入失败（事实层已保存）: {e}")
             return {"status": "error", "memories_added": 0}
@@ -793,7 +922,7 @@ class MemoryManager:
     def retrieve(self, user_id: str, query: str, limit: int = 10) -> list[str]:
         """按相关度返回记忆文本"""
         with self._lock:
-            facts = self._prune_expired(list(self._users.get(user_id, [])))
+            facts = self._visible_facts(user_id)
 
         qb = _bigrams(query)
         scored = []
@@ -816,11 +945,13 @@ class MemoryManager:
         ]
 
         # 语义层补充（去重后拼在后面）
-        if self._mem0 is not None:
+        if self._mem0 is not None and not privacy.blocked(query) and not self.suppressed(user_id, query):
             try:
                 raw = self._mem0.search(query=query, user_id=user_id, limit=limit)
                 for item in raw.get("results", []):
                     memory = (item.get("memory") or "").strip()
+                    if privacy.blocked(memory) or self.suppressed(user_id, memory):
+                        continue
                     if memory and memory not in results:
                         results.append(memory)
             except Exception as e:
@@ -832,7 +963,7 @@ class MemoryManager:
 
     def get_all_memories(self, user_id: str) -> list[dict]:
         with self._lock:
-            facts = self._prune_expired(list(self._users.get(user_id, [])))
+            facts = self._visible_facts(user_id)
 
         items = []
         for f in sorted(facts, key=lambda x: x.get("ts", 0)):
@@ -854,6 +985,8 @@ class MemoryManager:
                 raw = self._mem0.get_all(user_id=user_id)
                 for item in raw.get("results", []):
                     memory = (item.get("memory") or "").strip()
+                    if privacy.blocked(memory) or self.suppressed(user_id, memory):
+                        continue
                     if memory and all(memory != it["memory"] for it in items):
                         items.append({
                             "id": str(item.get("id", "")),
@@ -874,17 +1007,29 @@ class MemoryManager:
                 # 事实层没有，可能是 mem0 的条目
                 if self._mem0 is not None:
                     try:
+                        rows = self._mem0.get_all(user_id=user_id).get("results", [])
+                        item = next((r for r in rows if str(r.get("id")) == memory_id), None)
+                        if not item or not item.get("memory"):
+                            return {"status": "error", "message": "没有找到这条记忆"}
+                        self._epochs[user_id] = self.epoch(user_id) + 1
+                        self._mark(user_id, dict(id=memory_id, slot="evidence", value=item["memory"]))
+                        self._save()
                         self._mem0.delete(memory_id=memory_id)
                         return {"status": "ok"}
                     except Exception as e:
                         return {"status": "error", "message": str(e)}
                 return {"status": "error", "message": "没有找到这条记忆"}
+            self._epochs[user_id] = self.epoch(user_id) + 1
+            self._mark(user_id, next(f for f in facts if f["id"] == memory_id))
             self._users[user_id] = remaining
+            self._redact_evidence(user_id)
             self._save()
+            self._purge_semantic(user_id)
         return {"status": "ok"}
 
     def clear_memories(self, user_id: str) -> dict:
         with self._lock:
+            self._epochs[user_id] = self.epoch(user_id) + 1
             self._users.pop(user_id, None)
             self._save()
 

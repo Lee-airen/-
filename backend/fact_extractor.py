@@ -11,6 +11,7 @@ deepseek-flash 做结构化 JSON 判定；只接受 high 置信结果。
 """
 
 import json
+import memory_privacy as privacy
 import re
 import time
 from typing import Optional
@@ -77,7 +78,7 @@ _EXTRACTOR_SYSTEM_PROMPT = """你是“小星”聊天应用的长期记忆抽�
 def memory_extraction_candidate(message: str) -> bool:
     """高召回候选门控：只有可能包含知夏本人事实/安排的消息才进入小模型。"""
     text = (message or "").strip()
-    if len(text) < 5 or len(text) > 400:
+    if privacy.blocked(text) or len(text) < 5 or len(text) > 400:
         return False
     if is_greeting_message(text) or is_farewell_message(text) or is_low_energy_message(text):
         return False
@@ -171,7 +172,7 @@ def extract_facts_with_llm(client, model: str, message: str, existing_facts=None
         confidence = str(item.get("confidence") or "").strip().lower()
         if slot not in MEMORY_EXTRACTION_SLOTS or confidence != "high":
             continue
-        if not _is_usable(slot, value):
+        if privacy.blocked(value) or privacy.invalid_place(slot, value) or not _is_usable(slot, value):
             continue
         key = (slot, value)
         if key in seen:
