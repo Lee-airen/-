@@ -27,7 +27,7 @@ MEMORY_EXTRACTION_SLOTS = (
 _EXPIRING_SLOTS = {"recent_event", "agreement"}
 _DEFAULT_EXPIRY_DAYS = {"recent_event": 3, "agreement": 7}
 
-# 高召回候选门控：只有出现第一人称事实/近况信号的消息才值得调用小模型
+# 直接陈述的个人事实。下方另处理省略主语的自然表达。
 _CANDIDATE_SIGNAL_RE = re.compile(
     r"我叫|我的名字|我今年|我的生日|我生日|我老家|我家乡|我来自|我住在|我家住|我现居|"
     r"我养了|我有(?:一只|只|个)?(?:猫|狗|宠物)|"
@@ -38,6 +38,37 @@ _CANDIDATE_SIGNAL_RE = re.compile(
     r"我(?:不)?(?:喜欢|讨厌|热爱|迷上了|爱上)|我爱|"
     r"我在[^，。！？\s]{1,12}(?:读书|上学|念书|工作|实习|住|生活|备考|复习|准备|考试|面试)|"
     r"我们(?:约好|说好|商量好|决定)"
+)
+
+_NON_FACT_RE = re.compile(
+    r"假如|如果|假设|(?<!主)要是|开玩笑|打个比方|你猜|听说|据说|可能是我|"
+    r"(?:朋友|同学|室友|舍友|同事|老师|他|她)(?:跟我|对我)?说|"
+    r"^(?:能不能|请)?(?:帮我|替我|给我)(?:写|想|做|制定|规划|编|查|设计)"
+)
+_OTHER_SUBJECT_RE = re.compile(
+    r"^(?:你|您|他|她|别人|同学|朋友|室友|舍友|同事|老师|妈妈|爸爸|小星(?:姐)?(?:要|在|也|明天|下周|最近))"
+)
+_TRANSIENT_RE = re.compile(
+    r"^(?:我)?(?:现在|今天|明天|最近|今晚|一会儿)?(?:准备|打算|想|先|要|再|去|就|随便|有点|好|很)*"
+    r"(?:睡觉?|休息|吃饭|吃点.{0,5}|洗澡|喝水|试试(?:看)?|困|累|忙|去忙)(?:了|啦|吧|啊|呀|哦)?$"
+)
+_WHEN = (
+    r"(?:明天|明早|明晚|后天|(?:这|本|下)个?(?:星期|周|月)|周[一二三四五六日末天]|"
+    r"星期[一二三四五六日天]|月底|明年|\d{1,2}月\d{1,2}[日号])"
+)
+_EVENT = (
+    r"(?:考试|考[研证]|考(?!虑|察|验|勤|核)[\u4e00-\u9fff]{1,5}|面试|笔试|答辩|比赛|"
+    r"搬家|搬去|入职|报到|开学|毕业|回家|出差|演出|培训|复赛|签约)"
+)
+_NATURAL_SIGNAL_RE = re.compile(
+    rf"{_WHEN}[^，。！？]{{0,12}}{_EVENT}|"
+    r"(?:要|快|临近|马上|准备|备战|忙着|该).{0,6}(?:期中|期末|考试|答辩|面试)|"
+    r"(?:项目|论文|课题|实验|毕设|工作|进度).{0,10}(?:瓶颈|卡住|卡了|进展|突破|停滞|完成|延期)|"
+    r"(?:一直|从小|长期|一向|平时|向来|通常|最|每周|每天|每个周末).{0,10}(?:喜欢|爱|讨厌|习惯|坚持|兴趣|要求|偏好)|"
+    r"(?:很少有|没什么|没有|不太有)(?:什么)?(?:兴趣|要求)|"
+    r"(?:打算|计划|准备|决心|目标是|坚持).{0,10}(?:学习?|考研|考证|备考|练|实习|申请|找工作|读研|攒钱|减重)|"
+    r"(?:约好|说好|说定|约定).{0,12}(?:一起|再|去|见|聊|看|提醒)|"
+    r"(?:等|到时候|之后|结果|成绩).{0,18}(?:告诉你|跟你说|给你看|和你说|提醒你)"
 )
 
 _EXTRACTOR_SYSTEM_PROMPT = """你是“小星”聊天应用的长期记忆抽取器，不是聊天角色。只从“知夏”这一轮说的话里，抽取关于【知夏本人】、以后聊天还用得上的稳定事实、近期安排或约定。
@@ -78,11 +109,26 @@ _EXTRACTOR_SYSTEM_PROMPT = """你是“小星”聊天应用的长期记忆抽�
 def memory_extraction_candidate(message: str) -> bool:
     """高召回候选门控：只有可能包含知夏本人事实/安排的消息才进入小模型。"""
     text = (message or "").strip()
-    if privacy.blocked(text) or len(text) < 5 or len(text) > 400:
+    if not 4 <= len(text) <= 400 or privacy.blocked(text):
         return False
     if is_greeting_message(text) or is_farewell_message(text) or is_low_energy_message(text):
         return False
-    return bool(_CANDIDATE_SIGNAL_RE.search(text))
+    if _NON_FACT_RE.search(text):
+        return False
+    if re.search(r"^(?:我们)?(?:说好|约好|说定)了?[，,].{1,12}一起", text) and not re.search(r"[?？吗]", text):
+        return True
+    # 只过滤问句所在分句，避免把“明天要答辩，有什么建议吗”整体丢弃。
+    for clause in re.split(r"[，,。！!；;\n]", text):
+        clause = clause.strip()
+        if re.fullmatch(r"这不是(?:又)?(?:快|要|马上).{0,6}(?:期末|期中|考试|答辩)了吗[？?]?", clause):
+            return True
+        if not clause or re.search(r"[？?]|(?:吗|么|呢)$|是不是|会不会|能不能|要不要", clause):
+            continue
+        if _OTHER_SUBJECT_RE.match(clause) or _TRANSIENT_RE.fullmatch(clause):
+            continue
+        if _CANDIDATE_SIGNAL_RE.search(clause) or _NATURAL_SIGNAL_RE.search(clause):
+            return True
+    return False
 
 
 def _clean_value(value) -> str:

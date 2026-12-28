@@ -24,6 +24,31 @@ def json_response(payload_text):
 
 
 class CandidateGateTests(unittest.TestCase):
+    def test_natural_statements_can_omit_the_subject(self):
+        for text in [
+            "明天考试", "周五要答辩，有什么建议吗？", "项目这几天卡住了",
+            "平时就喜欢看纪录片", "一直坚持跑步", "从小就不喜欢吃辣",
+            "约好了，周日一起看展", "等比赛结束再告诉你", "打算学点摄影",
+        ]:
+            with self.subTest(text=text):
+                self.assertTrue(memory_extraction_candidate(text))
+
+    def test_skip_speculation_quotations_and_temporary_actions(self):
+        for text in [
+            "如果我明天考试就麻烦了", "她说我喜欢摄影", "明天考试吗？",
+            "我准备睡了", "我最近很累", "帮我写一份面试计划",
+            "你一直喜欢游泳", "下周考虑一下", "明天考试" + "呀" * 397,
+        ]:
+            with self.subTest(text=text):
+                self.assertFalse(memory_extraction_candidate(text))
+
+    def test_privacy_veto_applies_before_clause_selection(self):
+        for text in [
+            "下周面试，这条别记住", "一直喜欢散步，最近在服药",
+            "说好了，明天一起去医院", "明天要考试，我的密码是测试串",
+        ]:
+            self.assertFalse(memory_extraction_candidate(text), text)
+
     def test_greetings_and_low_energy_are_not_candidates(self):
         for text in ["你好", "小星姐，晚上好呀", "嗯嗯", "晚安", "哈哈"]:
             self.assertFalse(memory_extraction_candidate(text), text)
@@ -45,6 +70,15 @@ class CandidateGateTests(unittest.TestCase):
 
 
 class ExtractFactsTests(unittest.TestCase):
+    def test_new_candidate_still_requires_high_confidence(self):
+        client = self.make_client(json.dumps({"facts": [
+            {"slot": "recent_event", "value": "周末比赛", "confidence": "high"},
+            {"slot": "hobby", "value": "跑步", "confidence": "medium"},
+        ]}))
+        facts = extract_facts_with_llm(client, "deepseek-flash", "周末要参加比赛")
+        client.chat.completions.create.assert_called_once()
+        self.assertEqual([("recent_event", "周末比赛")], [(f["slot"], f["value"]) for f in facts])
+
     def make_client(self, content):
         return SimpleNamespace(
             chat=SimpleNamespace(

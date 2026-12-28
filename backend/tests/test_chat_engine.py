@@ -1521,6 +1521,19 @@ class ChatEngineTests(unittest.TestCase):
         )
         self.assertEqual(school["origin"], "llm_extract")
 
+    def test_implicit_event_uses_background_extraction_unless_private(self):
+        extract = mock.Mock(return_value=[{"slot": "recent_event", "value": "周五答辩"}])
+        self.engine._fact_extractor_override = extract
+        with mock.patch("chat_engine.threading.Thread") as worker:
+            self.engine._store_memory_async("u1", "周五要答辩了", "加油")
+            worker.return_value.start.assert_called_once()
+            extract.assert_not_called()
+            worker.call_args.kwargs["target"]()
+            self.engine._store_memory_async("u1", "周五要答辩了，但别记住", "好")
+            worker.assert_called_once()
+        extract.assert_called_once_with("周五要答辩了")
+        self.assertEqual(self.engine.memory_manager.get_slot_value("u1", "recent_event"), "周五答辩")
+
     def test_llm_fact_extraction_skipped_for_greeting(self):
         called = []
 
