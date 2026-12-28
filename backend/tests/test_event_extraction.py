@@ -49,6 +49,16 @@ class EventExtractionTests(unittest.TestCase):
     def test_high_confidence_required_even_with_full_support(self):
         self.assertEqual(self.extract("下周要参加比赛", "下周比赛", confidence="medium"), [])
 
+    def test_named_recipient_requires_direct_promise(self):
+        for message, value, expected in [
+            ("等作品完成我再给你看", "等作品完成给小星看", "等作品完成给你看"),
+            ("等名单公布我再告诉你", "等名单公布告诉小星姐", "等名单公布告诉你"),
+        ]:
+            self.assertEqual(self.extract(message, value, slot="agreement")[0]["value"], expected)
+        for message in ("等名单公布我再告诉老师", "等名单公布你提醒我", "等名单公布我不会告诉你",
+                        "朋友说等名单公布再告诉你", "等名单公布再告诉你，别记"):
+            self.assertFalse(self.extract(message, "等名单公布告诉小星", slot="agreement"))
+
     def test_day_floor_and_persistence_in_shanghai_time(self):
         monday = datetime(2026, 12, 28, 23, 59, tzinfo=ZoneInfo("Asia/Shanghai"))
         end = datetime(2027, 1, 7, tzinfo=monday.tzinfo)

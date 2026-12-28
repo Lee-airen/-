@@ -61,17 +61,32 @@ _WHEN = (
 )
 _EVENT = (
     r"(?:考试|考[研证]|考(?!虑|察|验|勤|核)[\u4e00-\u9fff]{1,5}|面试|笔试|答辩|比赛|"
-    r"搬家|搬去|入职|报到|开学|毕业|回家|出差|演出|培训|复赛|签约)"
+    r"搬家|搬去|入职|报到|开学|毕业|回家|出差|演出|培训|签约|"
+    r"(?:初|复|决|预|半决)赛|(?:初|复)试|开题|(?:报告|答辩|交流|发布|汇报)会)"
+)
+# 这些信号只放行候选，职业、归属和是否构成承诺仍需模型确认。
+_BACKGROUND_RE = re.compile(
+    r"^(?:我家|家里|家中|我们家).{0,5}养(?:了|着|有)?(?:一|两)?只|"
+    r"^我(?:现在|目前)?是(?:一名|一位|个|做)|"
+    r"^(?:我)?(?:现在|目前)?(?:常住|现居|就读于|从事|主修)|"
+    r"^我(?:学|读)的是|我的(?:职业|工作|爱好)是|"
+    r"^.{1,15}是我.{0,10}(?:爱好|兴趣|习惯)|"
+    r"(?:坚持|持续).{1,10}(?:年|个月)|(?:一直|正在|最近|在)为.{1,15}(?:做准备|努力|备战)"
+)
+_PROMISE = re.compile(r"告诉你|跟你说|和你说|给你看|向你报喜|提醒你")
+_AGREED = re.compile(r"约好|约定|说好|说定|答应|商量好|决定一起")
+_FOLLOWUP_RE = re.compile(
+    rf"(?:等|到时候|之后|以后|结果|成绩|完成后|结束后|拿到).{{0,20}}(?:{_PROMISE.pattern})"
 )
 _NATURAL_SIGNAL_RE = re.compile(
     rf"{_WHEN}[^，。！？]{{0,12}}{_EVENT}|"
     r"(?:要|快|临近|马上|准备|备战|忙着|该).{0,6}(?:期中|期末|考试|答辩|面试)|"
-    r"(?:项目|论文|课题|实验|毕设|工作|进度).{0,10}(?:瓶颈|卡住|卡了|进展|突破|停滞|完成|延期)|"
+    r"(?:项目|论文|课题|实验|毕设|工作|进度).{0,10}(?:瓶颈|卡[住了在]|进展|突破|停滞|完成|延期)|"
     r"(?:一直|从小|长期|一向|平时|向来|通常|最|每周|每天|每个周末).{0,10}(?:喜欢|爱|讨厌|习惯|坚持|兴趣|要求|偏好)|"
     r"(?:很少有|没什么|没有|不太有)(?:什么)?(?:兴趣|要求)|"
     r"(?:打算|计划|准备|决心|目标是|坚持).{0,10}(?:学习?|考研|考证|备考|练|实习|申请|找工作|读研|攒钱|减重)|"
-    r"(?:约好|说好|说定|约定).{0,12}(?:一起|再|去|见|聊|看|提醒)|"
-    r"(?:等|到时候|之后|结果|成绩).{0,18}(?:告诉你|跟你说|给你看|和你说|提醒你)"
+    r"(?:我们|咱们|咱俩|我俩)(?:已经)?(?:约好|约定|说好|说定).{2,}|"
+    r"(?:约好|说好|说定|约定).{0,12}(?:一起|再|去|见|聊|看|提醒)"
 )
 
 _EXTRACTOR_SYSTEM_PROMPT = """你是“小星”聊天应用的长期记忆抽取器，不是聊天角色。只从“知夏”这一轮说的话里，抽取关于【知夏本人】、以后聊天还用得上的稳定事实、近期安排或约定。
@@ -134,7 +149,9 @@ def memory_extraction_candidate(message: str) -> bool:
             continue
         if _OTHER_SUBJECT_RE.match(clause) or _TRANSIENT_RE.fullmatch(clause):
             continue
-        if _CANDIDATE_SIGNAL_RE.search(clause) or _NATURAL_SIGNAL_RE.search(clause):
+        if any(pattern.search(clause) for pattern in (
+            _CANDIDATE_SIGNAL_RE, _NATURAL_SIGNAL_RE, _BACKGROUND_RE, _FOLLOWUP_RE
+        )):
             return True
     return False
 
@@ -169,13 +186,30 @@ _DAY = (
 _PERIOD = r"(?:凌晨|早上|上午|中午|下午|傍晚|晚上)"
 _CLOCK = r"(?:\d{1,2}[:：]\d{2}|[零〇一二两三四五六七八九十\d]{1,3}点(?:半|[一二三四五六七八九十\d]{1,3}分)?)"
 _TIME_MARKER = re.compile(rf"{_DAY}{_PERIOD}?{_CLOCK}?|{_PERIOD}{_CLOCK}?|{_CLOCK}")
-_PROMISE = re.compile(r"(?:告诉你|跟你说|和你说|给你看|向你报喜|提醒你)")
-_AGREED = re.compile(r"约好|约定|说好|说定|答应|商量好|决定一起")
 _SHANGHAI = ZoneInfo("Asia/Shanghai")
+
+
+_NAMED_RECIPIENT = re.compile(r"(告诉|跟|和|给|向|提醒)小星(?:姐)?(?=说|看|报喜|[，。！？]|$)")
+_REVERSED = re.compile(r"(?:你|小星(?:姐)?)(?:再|来|要|会|记得|负责)?(?:提醒|告诉|通知)我|(?:请|让|叫)你")
+
+
+def _recipient(text):
+    return _NAMED_RECIPIENT.sub(r"\1你", text)
 
 
 def _ground_event(message, value, slot):
     """只用能对应到同一分句的时间，不从相邻事件借日期。"""
+    if slot == "agreement":
+        if _REVERSED.search(message) or _REVERSED.search(value):
+            return None
+        if _NAMED_RECIPIENT.search(value) and not _PROMISE.search(_recipient(message)):
+            return None
+        message, value = _recipient(message), _recipient(value)
+        if _PROMISE.search(value):
+            if re.search(r"(?:别|不会|不想|不要|不再|不打算|不)(?:再)?(?:告诉|给|和|跟|提醒)", message):
+                return None
+            if ("给你看" in value) != ("给你看" in message):
+                return None
     value = "，".join(part for part in re.split(r"[，,]", value)
                      if not _TRANSIENT_RE.fullmatch(part.strip()))
     subject = _TIME_MARKER.sub("", value)

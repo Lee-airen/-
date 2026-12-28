@@ -24,6 +24,14 @@ def json_response(payload_text):
 
 
 class CandidateGateTests(unittest.TestCase):
+    def test_background_and_milestone_signals(self):
+        for text in ("家中养着一只鹦鹉", "我是一名调音师", "射箭是我的业余爱好",
+                     "研究项目卡在了验收阶段", "咱俩约定每周交换食谱", "选拔结束后我会和你说"):
+            self.assertTrue(memory_extraction_candidate(text), text)
+        for text in ("他是一名调音师", "你家里养了只鹦鹉吗", "假如我们约定周末见",
+                     "我是一位司机，别记住", "她说作品完成再给你看"):
+            self.assertFalse(memory_extraction_candidate(text), text)
+
     def test_natural_statements_can_omit_the_subject(self):
         for text in [
             "明天考试", "周五要答辩，有什么建议吗？", "项目这几天卡住了",
