@@ -81,6 +81,7 @@ class ChatEngineTests(unittest.TestCase):
         """把 chat_engine 里的 datetime.now() 固定到 2026-12-25 的指定时刻（上海），避免问好测试随时钟漂。"""
         from zoneinfo import ZoneInfo
         fixed = datetime(2026, 12, 25, hour, minute, tzinfo=ZoneInfo("Asia/Shanghai"))
+        self.frozen_ts = fixed.timestamp()
 
         class _FixedDatetime(datetime):
             @classmethod
@@ -1670,7 +1671,7 @@ class ChatEngineTests(unittest.TestCase):
         self.engine.relationship_state.set_status("u1", "dating", reason="explicit_confession")
         self.engine._commit_history("u1", "我明天要去参加活动", "活动怎么样，还顺利吗？")
         for item in self.engine._get_history("u1"):
-            item["ts"] = item["ts"] - 3 * 3600
+            item["ts"] = self.frozen_ts - 3 * 3600
 
         with mock.patch.object(
             self.engine.client.chat.completions,
