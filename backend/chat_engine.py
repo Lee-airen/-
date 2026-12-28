@@ -894,7 +894,19 @@ class ChatEngine:
             })
 
         # 摘要之前的旧消息已经压缩；其余原文直接加入。
-        messages.extend(recent_history)
+        # 摘要边界（covered_ts）或旧人设/兜底句过滤可能切掉配对的 user，
+        # 留下“开头就是 assistant”或“连续 assistant”的非法序列；
+        # DeepSeek 等接口会直接返回 400: an assistant message must follow a user message。
+        # 这里只规范送进模型的上下文（不改动历史文件与界面），裁掉前面不是 user 的孤立 assistant。
+        safe_history = []
+        for message in recent_history:
+            role = message.get("role") if isinstance(message, dict) else None
+            if role == "assistant" and (
+                not safe_history or safe_history[-1].get("role") != "user"
+            ):
+                continue
+            safe_history.append(message)
+        messages.extend(safe_history)
 
         if captured_place:
             captured_slot, captured_city = captured_place

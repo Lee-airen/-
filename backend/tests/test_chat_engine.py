@@ -1688,5 +1688,20 @@ class ChatEngineTests(unittest.TestCase):
         self.assertIn("上次聊到哪", policy)
         self.assertIn("我明天要去参加活动", policy)
 
+    def test_build_messages_drops_orphan_assistant_at_summary_boundary(self):
+        """摘要边界切在 assistant 上时，送模型的上下文不能残留孤立 assistant（否则 DeepSeek 400）。"""
+        self.engine._commit_history("u1", "上一轮的话", "上一轮的回复")
+        history = self.engine._get_history("u1")
+        # 模拟摘要覆盖到 user 这一条，使 pending 从配对的 assistant 开始
+        self.engine._summary_store.save("u1", "旧摘要", history[-2]["ts"])
+        messages = self.engine._build_messages("u1", "这一轮")
+        pair = [
+            (m["role"], m["content"])
+            for m in messages
+            if m["role"] in ("user", "assistant")
+        ]
+        self.assertEqual(pair[0], ("user", "这一轮"))
+        self.assertNotIn("上一轮的回复", [content for _, content in pair])
+
 if __name__ == "__main__":
     unittest.main()
