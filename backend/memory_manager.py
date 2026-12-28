@@ -22,6 +22,7 @@ import time
 import uuid
 from datetime import datetime
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 # ---------- mem0 可选依赖 ----------
 try:
@@ -222,6 +223,13 @@ def _clean_value(value: str) -> str:
 def _recorded_at_iso(ts: float) -> str:
     """把记忆记录时间转成带本机时区偏移的 ISO 字符串，便于溯源和界面显示。"""
     return datetime.fromtimestamp(float(ts)).astimezone().isoformat(timespec="seconds")
+
+
+def _format_memory(fact):
+    label = SLOT_LABELS.get(fact["slot"], "信息")
+    if fact.get("reference_date"):
+        label += f"（{fact['reference_date']} 提及）"
+    return f"{label}：{fact['value']}"
 
 
 def _strip_leading_prefixes(text: str, prefixes: tuple[str, ...]) -> str:
@@ -567,6 +575,8 @@ class MemoryManager:
         expires_at = item.get("expires_at")
         if isinstance(expires_at, (int, float)):
             fact["expires_at"] = float(expires_at)
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(item.get("reference_date", ""))):
+            fact["reference_date"] = item["reference_date"]
         return fact
 
     @staticmethod
@@ -772,7 +782,8 @@ class MemoryManager:
     # ---------- 写入 ----------
 
     def _apply_fact(self, facts: list, slot: str, value: str, raw: str,
-                    origin: str, stamp: float, expires_at: Optional[float] = None) -> tuple:
+                    origin: str, stamp: float, expires_at: Optional[float] = None,
+                    reference_date=None) -> tuple:
         """把一条事实合并进 facts 列表（原地修改），返回 (新增条数, 是否有变化)。"""
         changed = False
         # 只对明确等价的值做互斥纠正。
@@ -796,6 +807,8 @@ class MemoryManager:
                 existing["raw"] = raw or existing.get("raw", "")
                 existing["recorded_at"] = _recorded_at_iso(stamp)
                 existing["ts"] = stamp
+                if reference_date:
+                    existing["reference_date"] = reference_date
                 return 0, True
             return 0, changed
 
@@ -817,6 +830,8 @@ class MemoryManager:
         }
         if expires_at:
             record["expires_at"] = float(expires_at)
+        if reference_date:
+            record["reference_date"] = reference_date
         facts.append(record)
         return 1, True
 
@@ -879,8 +894,13 @@ class MemoryManager:
                 expires_at = item.get("expires_at")
                 if not isinstance(expires_at, (int, float)):
                     expires_at = None
+                reference_date = None
+                reference_ts = item.get("reference_ts")
+                if (slot in {"recent_event", "agreement"} and isinstance(reference_ts, (float, int))
+                        and 0 < reference_ts <= stamp):
+                    reference_date = datetime.fromtimestamp(reference_ts, ZoneInfo("Asia/Shanghai")).date().isoformat()
                 count, did_change = self._apply_fact(
-                    current, slot, value, raw or value, ORIGIN_LLM, stamp, expires_at=expires_at
+                    current, slot, value, raw or value, ORIGIN_LLM, stamp, expires_at, reference_date
                 )
                 added += count
                 changed = changed or did_change
@@ -940,7 +960,7 @@ class MemoryManager:
 
         scored.sort(key=lambda item: (-item[0], -item[1]))
         results = [
-            f"{SLOT_LABELS.get(f['slot'], '信息')}：{f['value']}"
+            _format_memory(f)
             for _, _, f in scored[:limit]
         ]
 
@@ -969,7 +989,7 @@ class MemoryManager:
         for f in sorted(facts, key=lambda x: x.get("ts", 0)):
             item = {
                 "id": f["id"],
-                "memory": f"{SLOT_LABELS.get(f['slot'], '信息')}：{f['value']}",
+                "memory": _format_memory(f),
                 "slot": f["slot"],
                 "source": "fact",
                 "origin": f.get("origin", ORIGIN_LEGACY),
