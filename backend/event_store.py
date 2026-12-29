@@ -8,7 +8,7 @@ from fact_extractor import _DAY, _TIME_MARKER
 ZONE = ZoneInfo("Asia/Shanghai")
 CLOSED = {"done", "cancelled", "expired"}
 _CHANGE = re.compile(r"改到|改成|改在|推迟到?|延期到?|提前到|挪到|改期|更正")
-_CANCEL = re.compile(r"取消了?|不去了|不办了|不用去了|作废了|不参加了")
+_CANCEL = re.compile(r"取消了?|不去了|不办了|不用去了|作废了|不参加了|不再(?:去|参加|参与|举办)")
 _DONE = re.compile(r"结束了|完成了|考完了|演完了|比完了|面试完了|答辩完了|已经通过|通过了|已结束|已完成|拿到结果|结果出来了")
 _UNCERTAIN = re.compile(r"[?？吗]|如果|要是|可能|也许|等.+(?:再|就)|计划取消|打算取消|别提|不要提|不想聊|还没|没(?:有)?(?:取消|结束|完成|改|考完)|并未|不是|听说|(?:朋友|同事|同学|室友|他|她)的")
 _PROMISE = re.compile(r"告诉你|跟你说|给你看|和你说|通知你|再联系你")
@@ -47,7 +47,7 @@ def date_window(text, stamp):
 
 
 def action(text):
-    if _UNCERTAIN.search(text):
+    if _UNCERTAIN.search(text) or re.search(r"别(?:再)?取消|不要取消|未取消|不取消|不(?:想|要)再?(?:聊|提|谈|问)|还没决定", text):
         return None
     if _CHANGE.search(text):
         return "reschedule"

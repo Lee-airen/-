@@ -1177,7 +1177,7 @@ class ChatEngine:
         """处理一条用户消息，返回机器人回复"""
         messages = self._build_messages(user_id, user_message)
         epoch = self.memory_manager.epoch(user_id) if self.memory_manager else None
-        fallback = SPACE_FALLBACK if self._turn_meta.get(user_id, {}).get("intent") == "refusal" else _FALLBACK_REPLY
+        fallback = SPACE_FALLBACK if self._turn_meta.get(user_id, {}).get("intent") in ("refusal", "switch") else _FALLBACK_REPLY
         greeting_prefix = str((self._turn_meta.get(user_id) or {}).get("greeting_prefix") or "")
 
         try:
@@ -1581,7 +1581,7 @@ class ChatEngine:
 
                 if not stopped and not invalidated() and not emitted:
                     # 模型正常结束却没给出任何正文：沿用原来的保守兜底
-                    fallback = SPACE_FALLBACK if self._turn_meta.get(user_id, {}).get("intent") == "refusal" else _FALLBACK_REPLY
+                    fallback = SPACE_FALLBACK if self._turn_meta.get(user_id, {}).get("intent") in ("refusal", "switch") else _FALLBACK_REPLY
                     diag["fallback"] = True
                     emitted.append(fallback)
                     yield fallback
@@ -1806,6 +1806,12 @@ class ChatEngine:
         if not text or any(bad in text for bad in ("作为AI", "作为人工智能", "系统提示", "记忆里")):
             text = ""
         if privacy.blocked(text) or (manager and manager.suppressed(user_id, text)):
+            text = ""
+        if kind == "daily" and manager:
+            from event_store import terms
+            if any(terms(event["content"]) & terms(text) for event in manager.list_events(user_id)):
+                text = ""
+        if proactive_paused(self._get_history(user_id), text):
             text = ""
         if manager and manager.epoch(user_id) != epoch:
             return {"message": "", "kind": kind, "emotion": self.get_emotion(user_id)}

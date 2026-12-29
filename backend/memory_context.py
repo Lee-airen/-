@@ -128,7 +128,7 @@ def build_memory_context(user_message, now, history=(), structured_facts=(), sum
         if uid in blocked_ids or fact.get("deleted_at") or fact.get("status", "active") not in ("active", "open"):
             reject(uid, "inactive")
         elif intent.topic_paused and (kind != "structured" or
-                                      (intent.excluded_topic and intent.excluded_topic in memory)):
+                                      any(s in memory for s in intent.excluded_topics)):
             reject(uid, "quiet")
         elif fact.get("opt_out") or quiet:
             reject(uid, "opt_out" if fact.get("opt_out") or privacy.opt_out(query) else "quiet")

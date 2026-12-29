@@ -92,6 +92,7 @@ def pick_greeting_tail_fallback(hour: int, variant_seed: int = 0, recent_texts=N
 
 # 退场/独处意图软标签：只用于给模型一条“结合上下文判断”的提示，不直接决定回复。
 _EXIT_REFUSAL_RE = re.compile(
+    r"(?<!不)(?:我想|我需要|让我|想要|先|想)(?:独处|安静一(?:会|阵|下)|自己静静|一个人坐会)|"
     r"(?:不想(?:聊天?|说话?)(?:了)?(?=$|[，。！？、\s,.!])|别(?:烦|理|管)我|让我一个人(?:待|静)|"
     r"(?<!不)想(?:一个人|自己)(?:待|静)|(?<!不)想静一?静|别打扰我|不要打扰我|先别理我)"
 )
@@ -134,33 +135,35 @@ class TurnIntent:
     mode: str
     topic_paused: bool
     excluded_topic: str
+    excluded_topics: tuple = ()
 
 
-def _topic_paused(history, text):
-    """Do not resume a declined subject on a greeting or an unrelated turn."""
-    later = [text]
-    for msg in reversed(history or []):
-        if not isinstance(msg, dict) or msg.get("role") != "user":
+def paused_topics(history, text=""):
+    """Retain separate boundaries until the user reopens each subject."""
+    pending = set()
+    for turn in [*(str(m.get("content") or "") for m in history or []
+                    if isinstance(m, dict) and m.get("role") == "user"), text]:
+        stop = _TOPIC_STOP.search(turn)
+        if stop:
+            if not detect_exit_intent(turn):
+                tail = re.split(r"[，。！？、\s,.!?]", turn[stop.end():])[0]
+                subject = re.sub(r"^(?:我的|关于)", "", tail).rstrip("了吧啦呀啊")
+                if subject.endswith("的事"):
+                    subject = subject[:-2]
+                pending.add(subject if 2 <= len(subject) <= 12 and subject not in
+                            ("这个", "这个话题", "这件事", "这些") else "*")
             continue
-        previous = str(msg.get("content") or "")
-        if _TOPIC_STOP.search(previous) and not detect_exit_intent(previous):
-            topic = re.search(r"(?:提|聊|说|谈|问)([^，。！？、\s]{2,12})", previous)
-            subject = topic[1].rstrip("了吧啦呀啊") if topic else ""
-            if len(subject) >= 2 and subject not in ("这个", "这个话题", "这件事", "这些"):
-                if any(subject in turn for turn in later):
-                    continue
-                return subject
-            if not any(_REOPEN.search(turn) for turn in later):
-                return "*"
-        later.append(previous)
-    return ""
+        if _REOPEN.search(turn):
+            pending.discard("*")
+        pending = {s for s in pending if s == "*" or s not in turn}
+    return tuple(sorted(pending))
 
 
 def decide_turn(text, history=(), boundary_cooldown=False):
     text = text or ""
     exit_kind = detect_exit_intent(text)
     stop = bool(_TOPIC_STOP.search(text))
-    pending = _topic_paused(history, text)
+    pending = paused_topics(history, text)
     paused = bool(stop or pending)
     protected = boundary_cooldown or privacy.blocked(text)
     mode = ""
@@ -182,16 +185,15 @@ def decide_turn(text, history=(), boundary_cooldown=False):
     direct = re.search(r"记得|记不记得|还记|来着|帮我回忆|说过", text)
     quiet = bool(protected or exit_kind or stop or (pending and not direct)
                  or is_farewell_message(text) or mode == "return")
-    return TurnIntent(exit_kind, quiet, mode, paused, pending)
+    return TurnIntent(exit_kind, quiet, mode, paused, pending[0] if pending else "", pending)
 
 
 def proactive_paused(history, detail=""):
     latest = next((m.get("content", "") for m in reversed(history or [])
                    if isinstance(m, dict) and m.get("role") == "user"), "")
-    pending = _topic_paused(history, "")
+    pending = paused_topics(history)
     return bool(detect_exit_intent(latest) == "refusal" or privacy.blocked(latest)
-                or _TOPIC_STOP.search(latest) or (pending and detail and
-                                                  (pending == "*" or pending in detail)))
+                or _TOPIC_STOP.search(latest) or (detail and any(s=="*" or s in detail for s in pending)))
 
 
 def _recent_replies_flat(history) -> bool:
@@ -560,7 +562,7 @@ def find_response_violations(
     greeting = (not low_energy and not farewell) and is_greeting_message(user_message)
     violations = []
     if (separated and "刚才" not in user_message and
-            re.search(r"比刚才|刚才(?:那|还|说|提|聊|你)|你刚才", text)):
+            re.search(r"比刚才|刚才|刚刚|刚(?:跟我|和我|说过|告诉我|聊过|提过|记下|跟你记)", text)):
         violations.append("fact_overreach")
 
     # 1) 事实边界：无论什么状态都检查；问句不算断言，已在历史/档案/摘要/用户话中出现过的词不算新编。
@@ -600,7 +602,11 @@ def find_response_violations(
                 violations.append("fact_overreach")
                 break
 
-    if detect_exit_intent(user_message) == "refusal" and (
+    if _TOPIC_STOP.search(user_message) and (
+            re.search(r"为什么|怎么了|再说说|继续说|再聊聊|怎么回事", text)
+            or any(s in text for s in paused_topics(history, user_message) if s != "*")):
+        violations.append("space_pressure")
+    elif detect_exit_intent(user_message) == "refusal" and (
             _QUESTION_TAIL_RE.search(text) or re.search(r"别走|别离开|记得回来|一定要回来|再陪我", text)):
         violations.append("space_pressure")
     if status == "friends" and re.search(r"我(?:现在|已经|就是|是)(?:是)?你(?:的)?女朋友|我们(?:现在|已经)?是恋人|我答应(?:和|跟)你在一起", text):
