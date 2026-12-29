@@ -1072,6 +1072,7 @@ class ChatEngine:
         messages.append({"role": "user", "content": user_message})
         grounding_parts = [system_prompt, *context["grounding_lines"]]
         self._turn_meta[user_id] = {
+            "history_cutoff": max((m.get("ts", 0) or 0 for m in history), default=0),
             "separated": separated,
             "intent": intent.mode or intent.exit,
             "relationship_status": relationship_update["status"],
@@ -1116,12 +1117,16 @@ class ChatEngine:
     def _reply_quality_violations(self, user_id: str, user_message: str, reply: str) -> list[str]:
         """对草稿做高置信风格/事实自检；只读本轮临时元信息与已有历史。"""
         meta = self._turn_meta.get(user_id) or {}
+        history = self._memory_history(user_id)
+        if "history_cutoff" in meta:
+            # After commit the reply must never serve as evidence for itself.
+            history = [m for m in history if (m.get("ts") or 0) <= meta["history_cutoff"]]
         return find_response_violations(
             reply,
             user_message,
             separated=bool(meta.get("separated")),
             relationship_status=meta.get("relationship_status", self.relationship_state.get_status(user_id)),
-            history=self._memory_history(user_id),
+            history=history,
             transition_changed=bool(meta.get("transition_changed", False)),
             boundary_cooldown=bool(meta.get("boundary_cooldown", False)),
             grounding_text=str(meta.get("grounding_text") or ""),

@@ -581,7 +581,8 @@ def find_response_violations(
             assistant_words = [str(m.get("content") or "") for m in history or []
                                if isinstance(m, dict) and m.get("role") == "assistant"]
             feelings = re.findall(r"轻快|解气|舒服|松快|踏实|紧张|失望|委屈|自责|后悔|难受|难过|高兴|开心", attribution[1])
-            if any(any(word in line for line in assistant_words)
+            recalling = bool(re.search(r"记得|回忆|说过什么", user_message))
+            if any((recalling or any(word in line for line in assistant_words))
                    and not any(word in line for line in user_words) for word in feelings):
                 violations.append("fact_overreach")
                 break

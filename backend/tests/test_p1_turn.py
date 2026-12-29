@@ -120,6 +120,16 @@ class TurnTests(unittest.TestCase):
         history.append(dict(role="user", content="对，我很开心"))
         self.assertNotIn("fact_overreach", find_response_violations(reply, "嗯", history=history))
 
+    def test_post_commit_check_never_uses_draft_as_evidence(self):
+        question = "你记得我怎么放松吗？"
+        self.engine._build_messages(USER, question)
+        reply = "你说读书的时候很高兴。"
+        check = self.engine._reply_quality_violations
+        self.assertIn("fact_overreach", check(USER, question, reply))
+        self.engine._commit_history(USER, question, reply)
+        self.assertIn("fact_overreach", check(USER, question, reply))
+        self.assertIn("fact_overreach", check(USER, question, "你忙了一整天。"))
+
     def test_evidence_distinguishes_extracted_and_inferred(self):
         db = self.engine.memory_manager
         db.store_llm_facts(USER, [dict(slot="hobby", value="打鼓"), dict(slot="hobby", value="作曲")],
