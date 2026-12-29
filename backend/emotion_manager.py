@@ -538,7 +538,7 @@ class EmotionManager:
             self._save()
             return self._metadata(state, self._neutral_ref())
 
-    def build_prompt_text(self, meta: dict) -> str:
+    def build_prompt_text(self, meta: dict, relationship_status=None, restrained=False) -> str:
         """把结构化情绪元数据转成模型可读的自然语言上下文。"""
         mood = meta.get("mood", "calm")
         mood_label = meta.get("mood_label") or MOOD_LABELS.get(mood, "平静")
@@ -562,7 +562,9 @@ class EmotionManager:
             "心情不能越过固定人设、安全边界、时间、记忆和事实；"
             "不要用情绪制造愧疚、索要安慰或阻止用户离开。"
         )
-        if mood == "shy":
+        if mood == "shy" and (relationship_status == "friends" or restrained):
+            text += "\n害羞只影响语气，不改变关系，不暗示接受表白或要求亲近。"
+        elif mood == "shy":
             text += (
                 "\n这轮是知夏带来的害羞和开心：可以脸红、轻声或有点小慌乱，"
                 "但要真诚地接受他的亲近，不要冷淡推开或否认。"

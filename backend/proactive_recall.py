@@ -78,6 +78,9 @@ def select_recall_fact(
         if not isinstance(item, dict):
             continue
         slot = item.get("slot")
+        event = item.get("event")
+        if event and (event["kind"] == "waiting" or event["status"] != "open"):
+            continue
         text = _fact_text(item)
         if not text or slot in _SKIP_SLOTS:
             continue

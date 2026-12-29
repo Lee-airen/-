@@ -104,7 +104,7 @@ class MemoryContextBaselineTests(unittest.TestCase):
                 {"slot": "dislike", "value": "香菜"},
                 {"slot": "job", "value": "实习"},
             ],
-            raw="阶段0基线合成数据",
+            # 直接注入已结构化的基线，不伪造一条不含目标的用户原话。
         )
 
     # ===== 1. MemoryManager.retrieve 基线 =====

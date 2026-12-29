@@ -12,7 +12,8 @@ from typing import Optional
 from zoneinfo import ZoneInfo
 import re
 
-from response_policy import is_farewell_message, is_greeting_message, is_low_energy_message
+from response_policy import decide_turn, detect_exit_intent, is_farewell_message, is_greeting_message, is_low_energy_message
+from event_store import action
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 HANDOFF_GAP_SECONDS = 2 * 60 * 60
@@ -78,6 +79,8 @@ def _last_substantive_exchange(history):
         content = str(message.get("content") or "").strip()
         if not content:
             continue
+        if detect_exit_intent(content) == "refusal" or action(content):
+            return None
         if (
             is_low_energy_message(content)
             or is_farewell_message(content)
@@ -98,9 +101,11 @@ def build_session_handoff_hint(
     now_ts: float,
     user_message: str = "",
     boundary_cooldown: bool = False,
+    intent=None,
 ) -> Optional[str]:
     """新会话第一轮返回一句“上次聊到哪”的提示；非新会话/无旧事/冷却中返回 None。"""
-    if boundary_cooldown or not history:
+    intent = intent or decide_turn(user_message, history)
+    if boundary_cooldown or not history or intent.quiet or intent.topic_paused:
         return None
     if user_message and (
         is_low_energy_message(user_message) or is_farewell_message(user_message)

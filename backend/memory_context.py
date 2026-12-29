@@ -4,10 +4,9 @@ import re
 from datetime import datetime, timezone, timedelta
 
 import memory_privacy as privacy
+from response_policy import decide_turn
 
 _ZONE = timezone(timedelta(hours=8))
-_QUIET = re.compile(r"别(?:再)?(?:提|聊|说|谈|问)|不(?:要|想)?(?:再)?(?:提|聊|谈|问)|换个话题|不方便说")
-_EXIT = re.compile(r"晚安|先睡|睡了|再见|回头聊|不聊了")
 _EXPLICIT = re.compile(r"记得|记不记得|还记|什么|哪|多少|来着|帮我回忆|说过")
 _INTENTS = {
     "pet": r"宠物|养的|小动物",
@@ -23,7 +22,8 @@ _INTENTS = {
 }
 _SINGLE = {"name", "hometown", "location", "school", "job", "age", "birthday", "year"}
 _PRIORITY = {"goal", "agreement", "follow_up"}
-_SOURCE = {"user_stated": "用户陈述", "model_inferred": "模型推断，待确认",
+_SOURCE = {"user_stated": "用户陈述", "model_extracted": "原文抽取，保留原意",
+           "model_inferred": "模型推断，待确认",
            "imported": "导入记录", "unknown": "来源未知，待确认"}
 _DATE = re.compile(r"^\d{4}-\d\d-\d\d")
 
@@ -61,7 +61,7 @@ def _line(item):
 
 def build_memory_context(user_message, now, history=(), structured_facts=(), summary=None,
                          events=(), proactive_recall_candidate=None, session_handoff_candidate=None,
-                         relationship_status=None, emotion=None, budget=None, *, deleted_ids=()):
+                         relationship_status=None, emotion=None, budget=None, *, deleted_ids=(), intent=None):
     """Select only supplied candidates. Summary and persona are never evidence of new facts."""
     query = user_message if isinstance(user_message, str) else ""
     stamp = _stamp(now.timestamp() if isinstance(now, datetime) and now.tzinfo else now)
@@ -75,7 +75,8 @@ def build_memory_context(user_message, now, history=(), structured_facts=(), sum
     max_items, max_chars = limit("max_items", 6), limit("max_chars", 500)
     rows = [r for r in history if isinstance(r, dict)] if isinstance(history, (list, tuple)) else []
     recent = "\n".join(str(r.get("content", "")) for r in rows[-10:])
-    quiet = privacy.blocked(query) or bool(_QUIET.search(query) or _EXIT.search(query))
+    intent = intent or decide_turn(query, rows)
+    quiet = intent.quiet
     intents = {key for key, regex in _INTENTS.items() if re.search(regex, query)}
     query_grams = _grams(query)
     blocked_ids = {str(v) for v in deleted_ids} if isinstance(deleted_ids, (set, list, tuple)) else set()
@@ -124,6 +125,9 @@ def build_memory_context(user_message, now, history=(), structured_facts=(), sum
             source = "unknown"
         if uid in blocked_ids or fact.get("deleted_at") or fact.get("status", "active") not in ("active", "open"):
             reject(uid, "inactive")
+        elif intent.topic_paused and (kind != "structured" or
+                                      (intent.excluded_topic and intent.excluded_topic in memory)):
+            reject(uid, "quiet")
         elif fact.get("opt_out") or quiet:
             reject(uid, "opt_out" if fact.get("opt_out") or privacy.opt_out(query) else "quiet")
         elif expiry is not None and (_stamp(expiry) or 0) <= stamp:

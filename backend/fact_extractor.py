@@ -79,6 +79,8 @@ _FOLLOWUP_RE = re.compile(
     rf"(?:等|到时候|之后|以后|结果|成绩|完成后|结束后|拿到).{{0,20}}(?:{_PROMISE.pattern})"
 )
 _NATURAL_SIGNAL_RE = re.compile(
+    r"我(?:的?(?:长期)?目标是|打算|计划|决定|立志|决心|准备长期|坚持|(?:以后|将来|未来)想)|"
+    r"我(?:每周|每天|每个月|平时)(?:都会|会|都|坚持)?(?:练|弹|吹|画|读|跑|游泳)|"
     rf"{_WHEN}[^，。！？]{{0,12}}{_EVENT}|"
     r"(?:要|快|临近|马上|准备|备战|忙着|该).{0,6}(?:期中|期末|考试|答辩|面试)|"
     r"(?:项目|论文|课题|实验|毕设|工作|进度).{0,10}(?:瓶颈|卡[住了在]|进展|突破|停滞|完成|延期)|"
@@ -102,7 +104,7 @@ _EXTRACTOR_SYSTEM_PROMPT = """你是“小星”聊天应用的长期记忆抽�
 - hobby：稳定的喜好（如“打篮球”“弹吉他”）
 - dislike：不喜欢的东西
 - pet：宠物
-- goal：持续的计划或目标（如“考研”“学做饭”）
+- goal：本人明确表达的持续投入或长期目标（如“考研”“学做饭”），保留原话动词和期限。一次考试、演出、面试或短期安排只能是 recent_event。两者并存时拆成两条，goal 不过期，日期仅属于相应步骤。日常兴趣不是目标。
 - family：家人、朋友、室友等亲友信息（如“妈妈是老师”“室友叫阿哲”）
 - recent_event：近期安排，或正在持续、有后续价值的重要近况。临近考试、项目遇到瓶颈、论文有重要进展都值得短期记住。可省略主语，未说日期也可 high。保留原话的事件和状态，不把困难推成失败或永久目标。给 expires_in_days（1-30，未定日期默认3）。
 - agreement：双方已确认的约定，或知夏主动承诺有结果后回来告诉小星。保留触发条件、事项和方向，如“等录取结果出了再告诉你”。不要写成小星承诺提醒，也不要假定结果已经出了。给 expires_in_days（1-30，未定日期默认7）。
@@ -247,6 +249,15 @@ def _ground_event(message, value, slot):
             return None
     clause = matches[0]
     source = _TIME_MARKER.findall(clause)
+    if slot == "recent_event" and source and times == source:
+        # Remove details borrowed from a separate goal, preserving the dated step verbatim.
+        borrowed = [other for other in clauses if other != clause and
+                    re.search(r"目标|决心|计划|打算|立志|长期|坚持", other)
+                    and any(word in other and word not in clause for word in anchors)]
+        if borrowed:
+            if len(clause) > 24 or not re.search(_EVENT, clause):
+                return None
+            return clause
     if times:
         if (len(times) == len(source) == 1
                 and (source[0].startswith(times[0]) or
@@ -350,6 +361,11 @@ def extract_facts_with_llm(client, model: str, message: str, existing_facts=None
         confidence = str(item.get("confidence") or "").strip().lower()
         if slot not in MEMORY_EXTRACTION_SLOTS or confidence != "high":
             continue
+        if slot == "goal":
+            from memory_manager import grounded_goal
+            value = grounded_goal(message, value or "")
+            if not value:
+                continue
         if slot in _EXPIRING_SLOTS:
             value = _ground_event(message, value, slot)
             if not value:

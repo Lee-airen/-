@@ -142,17 +142,15 @@ class TurnResponsePolicyTests(unittest.TestCase):
         )
         self.assertNotIn("这轮关系刚发生变化", without)
 
-    def test_breakup_turn_asks_for_two_short_messages_confirm_then_ask(self):
+    def test_breakup_turn_respects_decision_without_interrogation(self):
         policy = build_turn_response_policy(
             "我们分手吧，还是做朋友吧", "friends", history=[],
             transition_changed=True, previous_status="dating",
         )
         self.assertIn("这轮知夏提出分手/退回朋友", policy)
-        self.assertIn("不要立刻体面答应", policy)
-        self.assertIn("必须输出两行短消息", policy)
-        self.assertIn("你是认真的吗", policy)
-        self.assertIn("是不是自己最近哪里让他不舒服了", policy)
-        self.assertIn("两行之间必须换行分隔", policy)
+        self.assertIn("尊重他的决定", policy)
+        self.assertIn("不追问原因", policy)
+        self.assertNotIn("必须输出两行短消息", policy)
 
     def test_turn_policy_gives_short_tone_examples_per_scene(self):
         # 用一两句“像这样”的示范替代纯禁令，模型更容易抓住口吻。
@@ -445,7 +443,7 @@ class ResponseViolationTests(unittest.TestCase):
         policy = build_turn_response_policy(
             "今天复习有点累", "dating", history=[], recall_hint=hint
         )
-        self.assertIn("### 可以自然想起的事（可选，不必硬提；提了就当作真实旧事）", policy)
+        self.assertIn("### 可以自然想起的事（可选，推断需确认，安排不代表结果）", policy)
         self.assertIn("寒假一起去看电影", policy)
         self.assertIn("接不上就放在心里", policy)
 

@@ -10,7 +10,10 @@
 """
 
 import re
+from dataclasses import dataclass
 from typing import Optional
+
+import memory_privacy as privacy
 
 
 _TIDY_RE = re.compile(r"[\s，,、。.!！?？~～…:：;；\"'“”‘’]+")
@@ -89,8 +92,8 @@ def pick_greeting_tail_fallback(hour: int, variant_seed: int = 0, recent_texts=N
 
 # 退场/独处意图软标签：只用于给模型一条“结合上下文判断”的提示，不直接决定回复。
 _EXIT_REFUSAL_RE = re.compile(
-    r"(?:不想(?:聊天?|说话?)(?:了)?(?![这那])|别(?:烦|理|管)我|让我一个人(?:待|静)|"
-    r"想一个人(?:待|静)|想静一静|别打扰我|不要打扰我|先别理我)"
+    r"(?:不想(?:聊天?|说话?)(?:了)?(?=$|[，。！？、\s,.!])|别(?:烦|理|管)我|让我一个人(?:待|静)|"
+    r"(?<!不)想(?:一个人|自己)(?:待|静)|(?<!不)想静一?静|别打扰我|不要打扰我|先别理我)"
 )
 _EXIT_ENDING_RE = re.compile(
     r"(?:赶作业|写作业|去上课|去开会|去上班|要出门|出门了|准备睡|去睡了|要睡了|"
@@ -117,6 +120,78 @@ def detect_exit_intent(text: str) -> str:
     if _EXIT_POLITE_RE.search(content):
         return "polite"
     return ""
+
+
+_TOPIC_STOP = re.compile(r"(?<!特)别(?:再)?(?:提(?!多)|聊|说|谈|问)|不(?:要|想)?(?:再)?(?:提|聊|谈|问)|换个话题|不方便说")
+_REOPEN = re.compile(r"继续(?:聊|说|谈)|再聊聊|说回|聊回|可以(?:聊|提|谈)了")
+_RETURN = re.compile(r"^(?:我|我又)?(?:回来[啦了]|又来找你|来啦)")
+
+
+@dataclass(frozen=True)
+class TurnIntent:
+    exit: str
+    quiet: bool
+    mode: str
+    topic_paused: bool
+    excluded_topic: str
+
+
+def _topic_paused(history, text):
+    """Do not resume a declined subject on a greeting or an unrelated turn."""
+    later = [text]
+    for msg in reversed(history or []):
+        if not isinstance(msg, dict) or msg.get("role") != "user":
+            continue
+        previous = str(msg.get("content") or "")
+        if _TOPIC_STOP.search(previous) and not detect_exit_intent(previous):
+            topic = re.search(r"(?:提|聊|说|谈|问)([^，。！？、\s]{2,12})", previous)
+            subject = topic[1].rstrip("了吧啦呀啊") if topic else ""
+            if len(subject) >= 2 and subject not in ("这个", "这个话题", "这件事", "这些"):
+                if any(subject in turn for turn in later):
+                    continue
+                return subject
+            if not any(_REOPEN.search(turn) for turn in later):
+                return "*"
+        later.append(previous)
+    return ""
+
+
+def decide_turn(text, history=(), boundary_cooldown=False):
+    text = text or ""
+    exit_kind = detect_exit_intent(text)
+    stop = bool(_TOPIC_STOP.search(text))
+    pending = _topic_paused(history, text)
+    paused = bool(stop or pending)
+    protected = boundary_cooldown or privacy.blocked(text)
+    mode = ""
+    if not protected and not exit_kind:
+        if stop:
+            mode = "switch"
+        elif re.search(r"不用(?:帮我|给)|不要建议|别(?:给|教|分析|劝)|听我说|只想说说|只是想说说", text):
+            mode = "listen"
+        elif re.search(r"帮我(?:想|分析|看看)|怎么办|给(?:我)?(?:点|些|几个)?建议|有什么办法", text):
+            mode = "help"
+        elif (not re.search(r"没|失败|不顺|坏消息|[?？]", text)
+              and re.search(r"终于.{0,14}(?:顺|好|过|完成|成功|解决|做到)|成功了|好消息|顺利.{0,8}了|通过了", text)):
+            mode = "share"
+        elif re.search(r"你也这么想|你怎么看|你觉得呢|你同意吗", text):
+            mode = "discuss"
+        elif _RETURN.search(text):
+            mode = "return"
+    # A new, explicit memory question can retrieve unrelated facts.
+    direct = re.search(r"记得|记不记得|还记|来着|帮我回忆|说过", text)
+    quiet = bool(protected or exit_kind or stop or (pending and not direct)
+                 or is_farewell_message(text) or mode == "return")
+    return TurnIntent(exit_kind, quiet, mode, paused, pending)
+
+
+def proactive_paused(history, detail=""):
+    latest = next((m.get("content", "") for m in reversed(history or [])
+                   if isinstance(m, dict) and m.get("role") == "user"), "")
+    pending = _topic_paused(history, "")
+    return bool(detect_exit_intent(latest) == "refusal" or privacy.blocked(latest)
+                or _TOPIC_STOP.search(latest) or (pending and detail and
+                                                  (pending == "*" or pending in detail)))
 
 
 def _recent_replies_flat(history) -> bool:
@@ -243,6 +318,7 @@ def build_turn_response_policy(
     previous_status: Optional[str] = None,
     greeting_prefix: Optional[str] = None,
     greeting_mismatch: bool = False,
+    intent: Optional[TurnIntent] = None,
 ) -> Optional[str]:
     """生成本轮附加在系统消息末尾的表达策略；冷却中只保留事实边界。"""
     if not (user_message or "").strip():
@@ -251,7 +327,10 @@ def build_turn_response_policy(
     lines = ["## 本轮表达策略（高优先级，先照此组织回复）"]
     status = relationship_status if relationship_status in {"secret_crush", "dating", "friends"} else "secret_crush"
     low_energy = is_low_energy_message(user_message)
-    exit_intent = detect_exit_intent(user_message)
+    intent = intent or decide_turn(user_message, history, boundary_cooldown)
+    exit_intent = intent.exit
+    if intent.quiet:
+        handoff_hint = recall_hint = None
     refusal = exit_intent == "refusal"
     if refusal:
         farewell = False
@@ -266,6 +345,15 @@ def build_turn_response_policy(
 
     if boundary_cooldown:
         lines.append("- 本轮仍处于边界保护模式：先遵守上面的克制语气和事实边界，不撒娇、不讨好。")
+    elif intent.mode:
+        lines.append({
+            "switch": "- 尊重停下或换题的要求，不复述原话题，不追问原因；若他提出了新话题就接新话题。",
+            "listen": "- 先倾听，回应他明确说出的感受，不给方案、不分析原因，不把沉默当求助。",
+            "help": "- 围绕他要解决的问题给具体建议，按他要求的数量和范围回答，不替他做决定。",
+            "share": "- 他在报喜，回应这次具体进展，不延续先前的安慰，不把局部进展说成全部完成。",
+            "discuss": "- 说出自己的判断和理由，可以认同也可以不同意，不揣测他为什么这么问。",
+            "return": "- 接住他此刻的新状态，不追问此前的低落，不假定已经恢复，也不责怪离开。",
+        }[intent.mode])
     elif low_energy:
         lines.append(
             "- 知夏只是短短应了一声（嗯嗯/还好吧/哈哈/好），是在收尾或等你自然接话。"
@@ -339,6 +427,7 @@ def build_turn_response_policy(
         and not farewell
         and not refusal
         and not polite
+        and not intent.mode
         and _recent_replies_flat(history)
     ):
         lines.append(
@@ -347,7 +436,7 @@ def build_turn_response_policy(
         )
 
     # 多气泡：像微信一样，想连发时直接换行，每条单独一行（最多 3 条）
-    if not low_energy and not farewell and not refusal:
+    if not low_energy and not farewell and not refusal and intent.mode not in ("help", "switch", "listen"):
         lines.append(
             "- 想连发时直接换行，每条单独一行（最多 3 条）；同一句话别跨行，别用换行分段，别列清单，引用用逗号连一行。"
         )
@@ -356,10 +445,7 @@ def build_turn_response_policy(
     if transition_changed and not boundary_cooldown and not low_energy and not farewell and not refusal:
         if status == "friends" and previous_status in ("dating", "secret_crush"):
             lines.append(
-                "- 这轮知夏提出分手/退回朋友：不要立刻体面答应或用公事口吻（如“我知道了”“按你说的来”）。"
-                "必须输出两行短消息，像微信里连着发的两条：第一行只愣住确认（如“……你是认真的吗？”），"
-                "第二行只轻轻问是不是自己最近哪里让他不舒服了（如“是不是我最近哪里让你不舒服了？”）；"
-                "两行之间必须换行分隔，不要合并成一句，不要写第三行，也不要写成声明或大段抒情。"
+                "- 这轮知夏提出分手/退回朋友：尊重他的决定，可以表达失落，不追问原因、不要求再次确认。"
             )
         else:
             lines.append(
@@ -380,7 +466,7 @@ def build_turn_response_policy(
             "这一轮不用提问：直接接住他的话、说说你自己的感受或想法，或者轻轻收个尾，把话头留在你这边也行。"
         )
 
-    if not boundary_cooldown and not refusal:
+    if not boundary_cooldown and not refusal and not farewell and intent.mode != "switch":
         if status == "dating":
             lines.append(
                 "- 恋人口吻：像真正把他放在心上的女朋友，不是普通陪聊或客服。大多叫“知夏”，逗他时可偶尔叫“小弟弟”。"
@@ -404,7 +490,7 @@ def build_turn_response_policy(
     lines.append(
         "### 事实边界（每轮必须遵守）\n"
         "- 对知夏的活动、考试、行程、作息和情绪：只复述他明确说过的内容与程度。没说过的时长、人数、过程、成绩、结果、原因和未来安排一律留白，"
-        "不替他推断累坏了、没考好或明天要早起；需要接话就真诚地笼统回应或提一个开放问题。\n"
+        "不替他推断累坏了、没考好或明天要早起。自己的猜测不能当成他说过的话。\n"
         "- 关于你自己：只有固定档案、今日生活参考、此刻参考、当前关系进展和对话已有事实能当作已经发生。没有具体素材时，就谈感受、愿望和观点，"
         "或按今日参考/此刻参考的原意说一条，不自行添加没提供过的动作、食物、去处、物件或课程细节。\n"
         "- 共同回忆、约定、见面、买票、送礼等既成事实同样必须有出处；知夏只是提问或假设时，不能写成已经发生。"
@@ -412,7 +498,7 @@ def build_turn_response_policy(
     )
     if recall_hint:
         lines.append(
-            "### 可以自然想起的事（可选，不必硬提；提了就当作真实旧事）\n"
+            "### 可以自然想起的事（可选，推断需确认，安排不代表结果）\n"
             f"{recall_hint}"
         )
     if handoff_hint:
@@ -426,7 +512,7 @@ def build_turn_response_policy(
 # ---------- 输出自检：只做高置信、低误报的硬约束兜底 ----------
 
 _WARM_REFERENCE_RE = re.compile(r"(?:咱们|我们|约|一起|电影|见面)")
-_DURATION_OVERREACH_RE = re.compile(r"(?:一整天|整天|好几天|忙了几天|好几个小时|好几个钟头|从早到晚|通宵)")
+_DURATION_OVERREACH_RE = re.compile(r"(?:一整天|整天|好几天|忙了几天|好几个小时|好几个钟头|从早到晚|通宵|(?:练|忙|等|熬|挫败)了[那这]么久)")
 _SCHEDULE_OVERREACH_RE = re.compile(
     r"(?:明天(?:还)?(?:要|得|还得)(?:早起|上课|上早课|上班)|明天有课|今天没考好|肯定没考好|一定没考好|考砸了|"
     r"肯定累坏|一定累坏|肯定很累|一定很累|累坏了吧)"
@@ -483,6 +569,18 @@ def find_response_violations(
         is_question = full_sentence.rstrip().endswith(("?", "？")) or bool(_QUESTION_TAIL_RE.search(full_sentence))
         if is_question:
             continue
+        # A feeling suggested by the assistant is not a user statement.
+        attribution = re.search(r"(?:你(?:自己|刚才|之前|还|上次)*说(?:过)?|还说过)(.+)", bare_sentence)
+        if attribution and not re.search(r"[，,](?:那种|我觉得|我想|我猜|我也)", attribution[1]):
+            user_words = [user_message] + [str(m.get("content") or "") for m in history or []
+                                           if isinstance(m, dict) and m.get("role") == "user"]
+            assistant_words = [str(m.get("content") or "") for m in history or []
+                               if isinstance(m, dict) and m.get("role") == "assistant"]
+            feelings = re.findall(r"轻快|解气|舒服|松快|踏实|紧张|失望|委屈|自责|后悔|难受|难过|高兴|开心", attribution[1])
+            if any(any(word in line for line in assistant_words)
+                   and not any(word in line for line in user_words) for word in feelings):
+                violations.append("fact_overreach")
+                break
         for pattern in (_DURATION_OVERREACH_RE, _SCHEDULE_OVERREACH_RE):
             match = pattern.search(bare_sentence)
             if match and match.group(0) not in grounded:
@@ -497,6 +595,11 @@ def find_response_violations(
                 violations.append("fact_overreach")
                 break
 
+    if detect_exit_intent(user_message) == "refusal" and (
+            _QUESTION_TAIL_RE.search(text) or re.search(r"别走|别离开|记得回来|一定要回来|再陪我", text)):
+        violations.append("space_pressure")
+    if status == "friends" and re.search(r"我(?:现在|已经|就是|是)(?:是)?你(?:的)?女朋友|我们(?:现在|已经)?是恋人|我答应(?:和|跟)你在一起", text):
+        violations.append("relationship_overreach")
     if boundary_cooldown:
         return violations
 
@@ -528,6 +631,8 @@ def find_response_violations(
 
 
 _RETRY_FEEDBACK = {
+    "space_pressure": "尊重独处，只用一句陈述句收尾，不追问、不挽留。",
+    "relationship_overreach": "关系仍为朋友，不以恋人身份回应，不确认交往。",
     "low_energy_question": "草稿仍向知夏提了问题。知夏只是短回应，立刻改成一句陈述句：不提问、不反问，不列条件，只温柔接住或收尾。",
     "low_energy_greeting_echo": "草稿开头还在复读问候。删掉问候语，直接接住他刚才的话题，用陈述句。",
     "dating_greeting_cold": "草稿仍像礼貌性寒暄，没有恋人温度。带上一点具体的惦记、想他或贴近的关心，或回扣真实共同约定；如果本轮有“上次聊到哪”的提示，也可以顺口接一句；不要用泛泛提问凑字数。",
@@ -545,6 +650,9 @@ def build_retry_instruction(violations: list[str]) -> str:
             lines.append("- " + _RETRY_FEEDBACK[code])
     return "\n".join(lines)
 
+
+SPACE_FALLBACK = "好，我先不打扰你了。"
+FRIEND_FALLBACK = "嗯，我听到了。我们还是以朋友的分寸相处吧。"
 
 LOW_ENERGY_FALLBACKS = (
     "知夏，我在呢。先慢慢缓着，不急。",
@@ -601,6 +709,10 @@ def repair_unresolved_style(
 ) -> str:
     """一次重写后仍不合格时的最后兜底：只做不编造、不改话题的最小修复。"""
     text = (reply or "").strip()
+    if "space_pressure" in remaining_violations:
+        return SPACE_FALLBACK
+    if "relationship_overreach" in remaining_violations:
+        return FRIEND_FALLBACK
     if "low_energy_question" in remaining_violations or "low_energy_greeting_echo" in remaining_violations:
         return _pick_fallback(LOW_ENERGY_FALLBACKS, variant_seed, recent_texts)
     if "dating_greeting_cold" in remaining_violations:

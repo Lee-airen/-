@@ -18,6 +18,7 @@ import threading
 from datetime import datetime
 from typing import Optional
 from zoneinfo import ZoneInfo
+from response_policy import proactive_paused
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
@@ -156,12 +157,14 @@ class ProactiveService:
             return None
 
         history = self.engine._get_history(user_id) or []
+        if proactive_paused(history):
+            return None
         last_ts = self._last_message_ts(history)
         gap = (now_dt.timestamp() - last_ts) if last_ts is not None else float("inf")
 
         if gap >= FOLLOWUP_MIN_GAP_SECONDS:
             fact = self._pick_followup(user_id, history, state, now_dt.timestamp())
-            if fact:
+            if fact and not proactive_paused(history, fact.get("memory", "")):
                 return {
                     "kind": "followup",
                     "fact_id": fact.get("id"),

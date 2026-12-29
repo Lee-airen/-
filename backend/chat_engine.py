@@ -27,8 +27,12 @@ from relationship_events import (
     transition_reason,
 )
 from response_policy import (
+    decide_turn,
+    proactive_paused,
     DATING_GREETING_FALLBACKS,
     FACT_SAFE_FALLBACKS,
+    SPACE_FALLBACK,
+    FRIEND_FALLBACK,
     LOW_ENERGY_FALLBACKS,
     build_greeting_prefix,
     build_retry_instruction,
@@ -69,6 +73,8 @@ _MODEL_MAX_RETRIES = 1
 # 句子级自检里必须当场拦下的硬约束：编造细节、低能量追问、冷冰冰的恋人问候。
 # 称呼、亲昵这类“感觉”交给模型按语境自然表达，不再按轮次强查，也不追加机械补救句。
 _HARD_STREAM_VIOLATIONS = frozenset({
+    "space_pressure",
+    "relationship_overreach",
     "fact_overreach",
     "low_energy_question",
     "low_energy_greeting_echo",
@@ -151,7 +157,8 @@ _FALLBACK_REPLY = "嗯……我好像走神了一下，你刚才说什么？"
 # 所有硬编码兜底句（重写后仍不合格 / 兜底修复 / 空回复）。它们只用于应急，
 # 不应作为风格样本留在模型上下文里，否则模型会复读成口头禅。
 _FALLBACK_TEXTS = frozenset(
-    {_FALLBACK_REPLY, *LOW_ENERGY_FALLBACKS, *DATING_GREETING_FALLBACKS, *FACT_SAFE_FALLBACKS}
+    {_FALLBACK_REPLY, SPACE_FALLBACK, FRIEND_FALLBACK,
+     *LOW_ENERGY_FALLBACKS, *DATING_GREETING_FALLBACKS, *FACT_SAFE_FALLBACKS}
 )
 # 模型上下文里替换兜底句的占位说明（保留轮次结构，但不暴露模板原文）。
 _FALLBACK_CONTEXT_PLACEHOLDER = "（上轮为系统兜底回复，原文从略）"
@@ -852,6 +859,8 @@ class ChatEngine:
         elif not privacy.blocked(user_message):
             captured_place = self._maybe_capture_place(user_id, user_message)
             if self.memory_manager:
+                if self.memory_manager.update_events(user_id, user_message):
+                    self._invalidate_derived(user_id)
                 self.memory_manager.remember_places_from_text(user_id, user_message)
 
         other_memories = self._get_other_memories(user_id, user_message)
@@ -894,8 +903,13 @@ class ChatEngine:
         by_text = {row["memory"]: row for row in facts
                    if isinstance(row, dict) and isinstance(row.get("memory"), str)}
         retrieved = [by_text[text] for text in other_memories if text in by_text]
-        picked = select_recall_fact(list(by_text.values()), user_message, history=history, other_memories=other_memories,
-                                    turn_count=user_turns, boundary_cooldown=boundary_cooldown)
+        intent = decide_turn(user_message, history, boundary_cooldown)
+        picked = None
+        if not intent.quiet and not intent.topic_paused:
+            picked = select_recall_fact(
+                list(by_text.values()), user_message, history=history, other_memories=other_memories,
+                turn_count=user_turns, boundary_cooldown=boundary_cooldown,
+            )
         recall_candidate = None
         if picked:
             fact, reason = picked
@@ -903,6 +917,7 @@ class ChatEngine:
         handoff_hint = build_session_handoff_hint(
             history,
             now.timestamp(),
+            intent=intent,
             user_message=user_message,
             boundary_cooldown=boundary_cooldown,
         )
@@ -910,6 +925,7 @@ class ChatEngine:
             user_message, now_sh, history, retrieved,
             proactive_recall_candidate=recall_candidate,
             session_handoff_candidate=handoff_hint,
+            intent=intent,
             relationship_status=relationship_update["status"], emotion=emotion_meta,
         )
         recall_hint, handoff_hint = context["recall_hint"], context["handoff_hint"]
@@ -935,7 +951,7 @@ class ChatEngine:
                 else None
             ),
         )
-        if context["diagnostics"]["quiet"]:
+        if intent.quiet or intent.topic_paused:
             system_prompt += "\n本轮不要主动回顾旧事，尊重用户表达的话题边界。"
         if privacy.opt_out(user_message):
             system_prompt += (
@@ -946,7 +962,7 @@ class ChatEngine:
         elif privacy.blocked(user_message):
             system_prompt += "\n本轮不写入长期记忆。若对方要求记住，请说明隐私信息不能这样保存，不要复述凭据。"
         summary, recent_history = self._history_for_model(user_id)
-        if context["diagnostics"]["quiet"]:
+        if intent.quiet or intent.topic_paused:
             summary = None
 
         messages = [{"role": "system", "content": system_prompt}]
@@ -998,7 +1014,10 @@ class ChatEngine:
 
         messages.append({
             "role": "system",
-            "content": self.emotion_manager.build_prompt_text(emotion_meta),
+            "content": self.emotion_manager.build_prompt_text(
+                emotion_meta, relationship_update["status"],
+                restrained=bool(boundary_cooldown or intent.exit or intent.topic_paused
+                                or privacy.opt_out(user_message))),
         })
 
         if _is_pure_local_time_question(user_message):
@@ -1021,6 +1040,7 @@ class ChatEngine:
         # 把逐轮表达策略放在最靠近当前用户消息的位置，优先级高于前文的背景描述。
         response_policy = build_turn_response_policy(
             user_message,
+            intent=intent,
             relationship_status=relationship_update["status"],
             history=history,
             transition_changed=relationship_update["changed"],
@@ -1038,6 +1058,7 @@ class ChatEngine:
         messages.append({"role": "user", "content": user_message})
         grounding_parts = [system_prompt, *context["grounding_lines"]]
         self._turn_meta[user_id] = {
+            "intent": intent.mode or intent.exit,
             "relationship_status": relationship_update["status"],
             "transition_changed": relationship_update["changed"],
             "boundary_cooldown": boundary_cooldown,
@@ -1127,6 +1148,8 @@ class ChatEngine:
     def chat(self, user_id: str, user_message: str) -> str:
         """处理一条用户消息，返回机器人回复"""
         messages = self._build_messages(user_id, user_message)
+        epoch = self.memory_manager.epoch(user_id) if self.memory_manager else None
+        fallback = SPACE_FALLBACK if self._turn_meta.get(user_id, {}).get("intent") == "refusal" else _FALLBACK_REPLY
         greeting_prefix = str((self._turn_meta.get(user_id) or {}).get("greeting_prefix") or "")
 
         try:
@@ -1135,6 +1158,8 @@ class ChatEngine:
                 reply, used_fallback = self._generate_greeting_reply(
                     user_id, user_message, greeting_prefix, messages
                 )
+                if self.memory_manager and self.memory_manager.epoch(user_id) != epoch:
+                    return ""
                 source = "fallback" if used_fallback else None
                 self._commit_history(user_id, user_message, reply, source=source)
                 self._store_memory_sync(user_id, user_message, reply)
@@ -1146,7 +1171,7 @@ class ChatEngine:
 
             reply = (response.choices[0].message.content or "").strip()
             if not reply:
-                reply = _FALLBACK_REPLY
+                reply = fallback
             else:
                 violations = self._reply_quality_violations(user_id, user_message, reply)
                 if violations:
@@ -1160,7 +1185,9 @@ class ChatEngine:
                     )
 
             # 记录对话历史（短期，已落盘）；兜底模板句打 source 标记
-            reply = _normalize_bubbles_text(reply) or _FALLBACK_REPLY
+            if self.memory_manager and self.memory_manager.epoch(user_id) != epoch:
+                return ""
+            reply = _normalize_bubbles_text(reply) or fallback
             source = "fallback" if _is_fallback_reply(reply) else None
             self._commit_history(user_id, user_message, reply, source=source)
 
@@ -1175,7 +1202,7 @@ class ChatEngine:
             # 出错也要成对落盘：用户那句 + 小星实际说出来的错误提示，
             # 否则历史里会留下连续的 user，下一轮上下文就错位
             print(f"[WARN] 对话请求失败: {e}", flush=True)
-            reply = _FALLBACK_REPLY
+            reply = fallback
             self._commit_history(user_id, user_message, reply, source="fallback")
             return reply
 
@@ -1366,6 +1393,7 @@ class ChatEngine:
         - should_stop 返回真（用户点了停止/连接断开）时立刻关闭上游流并停止生成。
         """
         messages = self._build_messages(user_id, user_message)
+        epoch = self.memory_manager.epoch(user_id) if self.memory_manager else None
         emitted: list[str] = []
         stopped = False
         failed_empty = False
@@ -1373,7 +1401,12 @@ class ChatEngine:
         upstream = None
         diag = {"retried": False, "fallback": False, "hard_violations": []}
 
+        def invalidated():
+            return self.memory_manager and self.memory_manager.epoch(user_id) != epoch
+
         def stop_requested() -> bool:
+            if invalidated():
+                return True
             try:
                 return bool(should_stop and should_stop())
             except Exception:
@@ -1408,9 +1441,10 @@ class ChatEngine:
                 self._turn_diag[user_id] = diag
                 final_text = _normalize_bubbles_text("".join(emitted))
                 source = "fallback" if used_fallback else None
-                self._commit_history(user_id, user_message, final_text, source=source)
-                self._store_memory_sync(user_id, user_message, final_text)
-                self._store_memory_async(user_id, user_message, final_text)
+                if not invalidated():
+                    self._commit_history(user_id, user_message, final_text, source=source)
+                    self._store_memory_sync(user_id, user_message, final_text)
+                    self._store_memory_async(user_id, user_message, final_text)
             return
 
         def hard_violations(text: str) -> list:
@@ -1503,7 +1537,7 @@ class ChatEngine:
                             continue
                         emitted.append(sentence)
                         yield sentence
-                elif not stopped and buffer.strip():
+                elif not stopped and not invalidated() and buffer.strip():
                     sentence = buffer
                     current = "".join(emitted)
                     violations = hard_violations(current + sentence)
@@ -1515,10 +1549,12 @@ class ChatEngine:
                         emitted.append(sentence)
                         yield sentence
 
-                if not stopped and not emitted:
+                if not stopped and not invalidated() and not emitted:
                     # 模型正常结束却没给出任何正文：沿用原来的保守兜底
-                    emitted.append(_FALLBACK_REPLY)
-                    yield _FALLBACK_REPLY
+                    fallback = SPACE_FALLBACK if self._turn_meta.get(user_id, {}).get("intent") == "refusal" else _FALLBACK_REPLY
+                    diag["fallback"] = True
+                    emitted.append(fallback)
+                    yield fallback
             except Exception as e:
                 # 联网/搜索失败时不给前端展示技术细节，控制台仍保留排查信息。
                 print(f"[WARN] 流式对话失败: {type(e).__name__}: {e}", flush=True)
@@ -1531,7 +1567,7 @@ class ChatEngine:
         finally:
             close_upstream()
             self._turn_diag[user_id] = diag
-            if not failed_empty:
+            if not failed_empty and not invalidated():
                 # 正常结束、部分输出或用户停止：把实际说出口的内容成对落盘。
                 # 多气泡按“一行一条”规范成一条 assistant 消息（换行连接），兼容上下文格式。
                 final_text = _normalize_bubbles_text("".join(emitted))
@@ -1680,7 +1716,9 @@ class ChatEngine:
         now_sh = now_dt.astimezone(SHANGHAI_TZ)
         other_memories = self._get_other_memories(user_id, instruction)
         candidates = [r for r in self.get_memories(user_id) if r.get("memory") in other_memories]
-        context = build_memory_context(instruction, now_sh, self._memory_history(user_id), candidates)
+        history = self._memory_history(user_id)
+        intent = decide_turn("", history)
+        context = build_memory_context(instruction, now_sh, history, candidates, intent=intent)
         profile_card = self._build_user_profile_card(user_id, [r["line"] for r in context["selected"]])
         system_prompt = build_system_prompt(
             user_context=profile_card,
@@ -1692,6 +1730,8 @@ class ChatEngine:
             relationship_status=self.relationship_state.get_status(user_id),
         )
         summary, recent_history = self._history_for_model(user_id)
+        if intent.topic_paused:
+            summary, recent_history = None, []
         messages = [{"role": "system", "content": system_prompt}]
         if summary:
             messages.append({
@@ -1715,7 +1755,8 @@ class ChatEngine:
             now_dt = now_dt.replace(tzinfo=SHANGHAI_TZ)
         manager = self.memory_manager
         epoch = manager.epoch(user_id) if manager else None
-        if privacy.blocked(detail) or (manager and manager.suppressed(user_id, detail)):
+        if (proactive_paused(self._get_history(user_id), detail) or privacy.blocked(detail)
+                or (manager and manager.suppressed(user_id, detail))):
             return {"message": "", "kind": kind, "emotion": self.get_emotion(user_id)}
         instruction = self._proactive_instruction(kind, detail, window)
         messages = self._build_proactive_messages(user_id, instruction, now_dt)

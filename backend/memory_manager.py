@@ -15,6 +15,7 @@
 
 import json
 import memory_privacy as privacy
+from event_store import EventStore, CLOSED, action, date_window, transition
 import os
 import re
 import threading
@@ -88,7 +89,7 @@ _PATTERNS = [
 
 # 长期目标的严格句式：明确计划、正在准备，或带有未来时间语境的愿望。
 _GOAL_PLAN_RE = re.compile(
-    r"^我(?P<aux>打算|计划|规划|决心|立志|目标是?|准备)(?P<rest>[^\s，,。.！!？?；;]{1,24})$"
+    r"^我(?P<aux>打算|计划|规划|决心|立志|的?(?:长期)?目标是?|准备|决定|坚持)(?P<rest>[^\s，,。.！!？?；;]{1,32})$"
 )
 _GOAL_PROGRESS_RE = re.compile(
     r"^我在(?P<verb>准备|备考|复习|申请|找工作|求职)(?P<rest>[^\s，,。.！!？?；;]{0,22})$"
@@ -298,6 +299,10 @@ def _is_durable_goal(value: str) -> bool:
     """目标必须是可持续的计划；拒绝休息、听人讲话等即时动作或不完整残句。"""
     if not value or value in _VALUE_STOPWORDS:
         return False
+    if re.search(r"今天|今晚|明[天早晚]|后天|这周|下周|(?<!每)周[一二三四五六日末]|临时|这次|一次性", value):
+        return False
+    if re.search(r"期末|期中|考试|答辩|面试|开会|演出|聚会|出差|交作业|去一趟", value):
+        return False
     if value.startswith(("先", "现在", "马上", "立刻")):
         return False
     if value.endswith(_INCOMPLETE_VALUE_ENDINGS):
@@ -307,7 +312,16 @@ def _is_durable_goal(value: str) -> bool:
     # 临时吃喝玩乐/歇息不是长期目标；“打算学做饭”“计划开工作室”等仍可保存。
     if re.match(r"^(?:去)?(?:吃|喝|玩|逛|买|看|听|聊|睡|休息|歇|躺|洗|刷|打(?:一会)?游戏|开黑)", value):
         return False
-    return not bool(_TRANSIENT_GOAL_RE.fullmatch(value))
+    return not _TRANSIENT_GOAL_RE.fullmatch(value)
+
+
+def _has_goal_signal(value):
+    return bool(re.search(
+        r"长期|坚持|持续|每[天周月年日]|每个|半年|[一二三四五六七八九十两\d]+个?[年月]|"
+        r"^学(?!校|院|生)|^练|掌握|精通|钻研|研究|提升|提高|养成|培养|成为|^当|从事|从业|"
+        r"考研|考证|考取|考上|通过.{1,8}级|备考|读研|读博|申请.{0,8}(?:大学|留学|研究生)|求职|找工作|换工作|转行|"
+        r"减重|减肥|攒钱|存钱|创业|开店|开一.{1,8}店|开工作室|完成一部|写一[本部]|出版|创作|开发|攻读",
+        value))
 
 
 def _match_goal(clause: str, has_future: bool) -> Optional[str]:
@@ -316,10 +330,12 @@ def _match_goal(clause: str, has_future: bool) -> Optional[str]:
     if match:
         aux = match.group("aux")
         rest = _clean_value(match.group("rest"))
-        if aux == "准备":
+        if not _has_goal_signal(rest) and aux != "坚持":
+            return None
+        if aux in ("准备", "坚持"):
             if not _is_durable_goal(rest):
                 return None
-            value = _clean_value("准备" + rest)
+            value = _clean_value(aux + rest)
         else:
             value = rest
         return value if _is_durable_goal(value) else None
@@ -328,7 +344,9 @@ def _match_goal(clause: str, has_future: bool) -> Optional[str]:
     if match:
         verb = match.group("verb")
         rest = _clean_value(match.group("rest"))
-        if rest and not _is_durable_goal(rest):
+        if verb in ("复习", "申请") and not _has_goal_signal(verb + rest):
+            return None
+        if rest and verb == "准备" and (not _is_durable_goal(rest) or not _has_goal_signal(rest)):
             return None
         value = _clean_value(verb + rest)
         return value if _is_durable_goal(value) else None
@@ -337,7 +355,7 @@ def _match_goal(clause: str, has_future: bool) -> Optional[str]:
         match = _GOAL_WISH_RE.fullmatch(clause)
         if match:
             value = _clean_value(match.group("rest"))
-            return value if _is_durable_goal(value) else None
+            return value if _is_durable_goal(value) and _has_goal_signal(value) else None
     return None
 
 
@@ -432,9 +450,21 @@ def _extract_facts(message: str) -> list[tuple[str, str]]:
             continue
         if has_future:
             matches = [(slot, value) for slot, value in matches if slot == "goal"]
+        if re.search(r"明天|下周|后天|今晚|今天|稍后|等会|待会|假如|如果|假设", raw_clause):
+            matches = [(slot, value) for slot, value in matches if slot != "goal"]
         found.extend(matches)
 
     return found
+
+
+def grounded_goal(message, proposed):
+    """Keep the user's scope and duration even if the extractor shortened them."""
+    for slot, value in _extract_facts(message):
+        if slot != "goal":
+            continue
+        if len(proposed) >= 2 and (proposed in value or value in proposed and proposed in message):
+            return value
+    return None
 
 
 class MemoryManager:
@@ -459,6 +489,8 @@ class MemoryManager:
         self._archive = {}
         self._deleted = {}
         self._epochs = {}
+        self.events = EventStore()
+        self.events_enabled = _env_flag("XIAOXING_ENABLE_EVENTS", True)
         self._users: dict[str, list[dict]] = {}
         self._load()
 
@@ -544,6 +576,7 @@ class MemoryManager:
                 data = json.load(f)
             self._archive = data.get("archive", {})
             self._deleted = data.get("deleted", {})
+            self.events.rows = data.get("events", {})
             users = data.get("users", {})
             if isinstance(users, dict):
                 normalized = {}
@@ -558,6 +591,7 @@ class MemoryManager:
                         rows.append(self._normalize_fact(item))
                     normalized[uid] = self._prune_expired(rows)
                 self._users = normalized
+                self.events.prune(normalized)
         except Exception as e:
             # 文件损坏：备份后从空开始，不让整个后端启动失败
             print(f"[WARN] 记忆文件损坏，已备份并重置: {e}")
@@ -612,13 +646,54 @@ class MemoryManager:
         return [f for f in facts if not self._is_expired(f, now)]
 
     def _save(self):
-        payload = {"version": MEMORY_STORE_VERSION, "users": self._users, "deleted": self._deleted, "archive": self._archive}
+        self.events.prune(self._users)
+        payload = {"version": MEMORY_STORE_VERSION, "users": self._users, "deleted": self._deleted,
+                   "archive": self._archive, "events": self.events.rows}
         tmp = self._store_path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, self._store_path)
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self._store_path)
+        except OSError:
+            self._users, self._archive, self._deleted, self.events.rows = {}, {}, {}, {}
+            self._load()
+            raise
+
+    def list_events(self, uid, now=None):
+        """Read projection only. Expiry never turns an event into a result."""
+        if not self.events_enabled:
+            return []
+        now = time.time() if now is None else now
+        with self._lock:
+            rows = self.events.rows.get(uid, {})
+            result = []
+            for fact in self._users.get(uid, []):
+                event = rows.get(fact["id"])
+                if event and not privacy.blocked(fact["value"]):
+                    current = transition(event, None, now)
+                    result.append(dict(current, content=fact["value"]))
+            return result
+
+    def update_events(self, uid, text):
+        if not self.events_enabled or privacy.blocked(text) or not action(text):
+            return False
+        with self._lock:
+            # Invalidate an outstanding extraction even if its source has not landed yet.
+            self._epochs[uid] = self.epoch(uid) + 1
+            if self.events.update(uid, self._visible_facts(uid), text, time.time()):
+                self._save()
+                return True
+            return False
+
+    def mark_followed(self, uid, source, revision, stamp):
+        with self._lock:
+            rows = self.events.rows.get(uid, {})
+            event = rows.get(source)
+            if event and event["revision"] == revision and event["status"] == "open":
+                rows[source] = transition(event, "followed", stamp)
+                self._save()
 
     # ---------- 单值事实（系统/地点） ----------
 
@@ -682,13 +757,16 @@ class MemoryManager:
         with self._lock:
             self._epochs[uid] = self.epoch(uid) + 1
             removed = []
+            candidates = [f for f in self._users.get(uid, []) if f["id"] in self.events.rows.get(uid, {})
+                          and target and target in f["value"]]
+            event = candidates[0] if len(candidates) == 1 else None
             for fact in self._users.get(uid, []) + self._archive.get(uid, []):
                 slot, value = fact["slot"], fact["value"]
                 if slot == "year":
                     continue
                 matched = any(slot == s and privacy.canonical(s, v) == privacy.canonical(slot, value)
                               for s, v in pairs)
-                if target and (matched or slot == requested_slot or target in (value, fact.get("raw"))):
+                if target and (fact is event or matched or slot == requested_slot or target in (value, fact.get("raw"))):
                     self._mark(uid, fact)
                     removed.append(fact)
             for slot, value in pairs:
@@ -728,6 +806,9 @@ class MemoryManager:
     def _visible_facts(self, uid):
         # Do not silently erase pre-upgrade data on the next unrelated save.
         inactive_ids = {m["memory_id"] for m in self._deleted.get(uid, [])}
+        if self.events_enabled:
+            inactive_ids.update(k for k, e in self.events.rows.get(uid, {}).items()
+                                if e["status"] in CLOSED or e["valid_until"] <= time.time())
         return [f for f in self._prune_expired(self._users.get(uid, []))
                 if f["id"] not in inactive_ids and f.get("status", "active") == "active"
                 and not f.get("deleted_at") and not f.get("opt_out")
@@ -835,12 +916,22 @@ class MemoryManager:
                 changed = True
 
         existing = next((f for f in facts if f["slot"] == slot
-                         and privacy.canonical(slot, f["value"]) == key), None)
+                         and privacy.canonical(slot, f["value"]) == key
+                         and (slot not in EXPIRING_SLOTS or not self.events_enabled or
+                              date_window(value, stamp) == date_window(f["value"], f["ts"]))), None)
+        if existing is not None:
+            event = self.events.rows.get(user_id, {}).get(existing["id"])
+            if event and self.events_enabled and event["status"] in CLOSED:
+                if not re.search(r"重新|恢复|又要|再次", raw or ""):
+                    return 0, False
+                existing = None
         if existing is not None:
             # 同值：如果这次带了更晚的过期时间（例如考试改期），刷新有效期与原话
             if expires_at and float(expires_at) > float(existing.get("expires_at") or 0):
                 existing.setdefault("created_at", existing["ts"])
                 existing["expires_at"] = float(expires_at)
+                if event:
+                    event["valid_until"] = float(expires_at)
                 existing["raw"] = raw or existing.get("raw", "")
                 existing["recorded_at"] = _recorded_at_iso(stamp)
                 existing["ts"] = stamp
@@ -866,6 +957,9 @@ class MemoryManager:
             "origin": origin,
             "recorded_at": _recorded_at_iso(stamp),
         }
+        if (origin == ORIGIN_LLM and raw and value in raw and
+                slot in ("hobby", "goal", "recent_event", "agreement")):
+            record["fact_source"] = "model_extracted"
         if expires_at:
             record["expires_at"] = float(expires_at)
         if reference_date:
@@ -873,6 +967,8 @@ class MemoryManager:
         for old in previous:
             self._archive_replaced(user_id, old, record)
         facts.append(record)
+        if self.events_enabled and slot in EXPIRING_SLOTS:
+            self.events.attach(user_id, record)
         return 1, True
 
     def store_facts(self, user_id: str, messages: list[dict]) -> dict:
@@ -929,10 +1025,17 @@ class MemoryManager:
                 value = _clean_value(item.get("value"))
                 if slot not in SLOT_LABELS or slot == "year" or not value:
                     continue
+                if slot in EXPIRING_SLOTS and self.events_enabled and (
+                        item.get("confidence", "high") != "high" or action(raw or value) or action(value)):
+                    continue
+                if slot == "goal" and raw:
+                    value = grounded_goal(raw, value)
+                    if not value:
+                        continue
                 if not _is_usable_value(value, slot) or not self._allowed(user_id, slot, value, raw):
                     continue
                 expires_at = item.get("expires_at")
-                if not isinstance(expires_at, (int, float)):
+                if slot not in EXPIRING_SLOTS or not isinstance(expires_at, (int, float)):
                     expires_at = None
                 reference_date = None
                 reference_ts = item.get("reference_ts")
@@ -1024,6 +1127,7 @@ class MemoryManager:
     def get_all_memories(self, user_id: str) -> list[dict]:
         with self._lock:
             facts = self._visible_facts(user_id)
+            events = dict(self.events.rows.get(user_id, {})) if self.events_enabled else {}
 
         items = []
         for f in sorted(facts, key=lambda x: x.get("ts", 0)):
@@ -1039,6 +1143,10 @@ class MemoryManager:
             }
             if f.get("expires_at"):
                 item["expires_at"] = f["expires_at"]
+            if f["id"] in events:
+                event = events[f["id"]]
+                item["event"] = {key: event[key] for key in
+                                 ("kind", "window", "status", "revision", "valid_until")}
             items.append(item)
 
         if self._mem0 is not None:
