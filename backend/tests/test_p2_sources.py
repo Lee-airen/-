@@ -27,6 +27,10 @@ class Sources(unittest.TestCase):
         self.assertEqual(144,len({t for _,_,_,t in queries()}))
         for q in ("你平时怎么打发时间？","我该怎么放松？","我朋友靠什么谋生？","我养成了什么习惯？"):
             self.assertFalse(question_slots(q),q)
+        for q in ("我爱哪项运动？","我平时喜欢什么体育项目来着","我最喜欢哪种体育活动？"):
+            self.assertEqual({"hobby"},question_slots(q))
+        self.assertEqual({"dislike"},question_slots("我不喜欢哪项运动？"))
+        self.assertFalse(question_slots("我最爱哪支乐队？"))
 
     def test_abcd_e_and_f(self):
         for group in "ABCDEF":
