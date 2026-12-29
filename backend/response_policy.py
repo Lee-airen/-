@@ -657,6 +657,7 @@ def build_retry_instruction(violations: list[str]) -> str:
 
 
 SPACE_FALLBACK = "好，我先不打扰你了。"
+SHARE_FALLBACK = "真好呀，听到这个我也跟着开心。"
 FRIEND_FALLBACK = "嗯，我听到了。我们还是以朋友的分寸相处吧。"
 
 LOW_ENERGY_FALLBACKS = (
@@ -711,6 +712,7 @@ def repair_unresolved_style(
     remaining_violations: list[str],
     variant_seed: int = 0,
     recent_texts=None,
+    intent="",
 ) -> str:
     """一次重写后仍不合格时的最后兜底：只做不编造、不改话题的最小修复。"""
     text = (reply or "").strip()
@@ -723,6 +725,10 @@ def repair_unresolved_style(
     if "dating_greeting_cold" in remaining_violations:
         return _pick_fallback(DATING_GREETING_FALLBACKS, variant_seed, recent_texts)
     if "fact_overreach" in remaining_violations:
+        if intent == "share":
+            return SHARE_FALLBACK
+        if intent == "refusal":
+            return SPACE_FALLBACK
         # 无法安全修补具体脑补时，整句退回不提供任何新事实的陪伴陈述。
         return _pick_fallback(FACT_SAFE_FALLBACKS, variant_seed, recent_texts)
     # 不再追加“知夏，”前缀或“我在这儿陪着你。”这类机械补救句：称呼和亲昵应由模型按语境自然表达。

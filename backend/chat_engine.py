@@ -32,6 +32,7 @@ from response_policy import (
     DATING_GREETING_FALLBACKS,
     FACT_SAFE_FALLBACKS,
     SPACE_FALLBACK,
+    SHARE_FALLBACK,
     FRIEND_FALLBACK,
     LOW_ENERGY_FALLBACKS,
     build_greeting_prefix,
@@ -157,7 +158,7 @@ _FALLBACK_REPLY = "嗯……我好像走神了一下，你刚才说什么？"
 # 所有硬编码兜底句（重写后仍不合格 / 兜底修复 / 空回复）。它们只用于应急，
 # 不应作为风格样本留在模型上下文里，否则模型会复读成口头禅。
 _FALLBACK_TEXTS = frozenset(
-    {_FALLBACK_REPLY, SPACE_FALLBACK, FRIEND_FALLBACK,
+    {_FALLBACK_REPLY, SPACE_FALLBACK, FRIEND_FALLBACK, SHARE_FALLBACK,
      *LOW_ENERGY_FALLBACKS, *DATING_GREETING_FALLBACKS, *FACT_SAFE_FALLBACKS}
 )
 # 模型上下文里替换兜底句的占位说明（保留轮次结构，但不暴露模板原文）。
@@ -1201,6 +1202,7 @@ class ChatEngine:
                     remaining = self._reply_quality_violations(user_id, user_message, candidate)
                     reply = repair_unresolved_style(
                         candidate, remaining,
+                        intent=self._turn_meta.get(user_id, {}).get("intent"),
                         variant_seed=len(self._get_history(user_id)) + int(datetime.now().timestamp() // 60),
                         recent_texts=self._recent_assistant_texts(user_id),
                     )
@@ -1480,6 +1482,7 @@ class ChatEngine:
                 return candidate
             repaired = repair_unresolved_style(
                 candidate, remaining,
+                intent=self._turn_meta.get(user_id, {}).get("intent"),
                 variant_seed=self._repair_seed(user_id),
                 recent_texts=self._recent_assistant_texts(user_id),
             )

@@ -94,6 +94,34 @@ class TurnTests(unittest.TestCase):
                 self.assertNotIn("？", reply)
                 self.assertEqual(self.engine._get_history(USER)[-1]["source"], "fallback")
 
+    def test_good_news_keeps_tone_after_failed_rewrite(self):
+        def create(**kwargs):
+            part = SimpleNamespace(content="你忙了好几个小时。")
+            response = SimpleNamespace(choices=[SimpleNamespace(delta=part, message=part)])
+            return iter([response]) if kwargs.get("stream") else response
+        with patch.object(self.engine.client.chat.completions, "create", side_effect=create):
+            msg = "好消息，项目终于完成了！"
+            for reply in [self.engine.chat(USER, msg), "".join(self.engine.chat_stream(USER, msg))]:
+                self.assertIn("开心", reply)
+                self.assertNotIn("小时", reply)
+
+    def test_deleted_source_invalidates_chat_and_stream(self):
+        for i in range(2):
+            db = self.engine.memory_manager
+            uid = str(i)
+            db.store_llm_facts(uid, [dict(slot="recent_event", value="周五比赛")])
+            source = db.list_events(uid)[0]["id"]
+            def delayed(**kwargs):
+                self.engine.delete_memory(uid, source)
+                part = SimpleNamespace(content="你周五比赛。")
+                response = SimpleNamespace(choices=[SimpleNamespace(delta=part, message=part)])
+                return iter([response]) if kwargs.get("stream") else response
+            with patch.object(self.engine.client.chat.completions, "create", side_effect=delayed):
+                reply = (self.engine.chat(uid,"有安排吗") if i else
+                         "".join(self.engine.chat_stream(uid,"有安排吗")))
+                self.assertFalse(reply)
+                self.assertEqual(self.engine._get_history(uid), [])
+
     def test_no_unearned_upgrade(self):
         self.engine.relationship_state.set_status(USER, "friends", reason="fixture")
         self.engine._build_messages(USER, "我喜欢你")
