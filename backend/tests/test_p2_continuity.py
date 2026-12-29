@@ -73,6 +73,12 @@ class Continuity(unittest.TestCase):
         self.assertIn("钟表师",str(messages))
         self.assertNotIn("模型推断，待确认",str(messages))
         self.assertIn("求证",messages[-2]["content"])
+        self.assertNotIn("钟表师",messages[0]["content"])
+        self.assertIn("fact_overreach",self.engine._reply_quality_violations(
+            USER,"我做哪一行？","你之前说过是钟表师。"))
+        self.db.store_llm_facts(USER,[dict(slot="hobby",value="武术")])
+        fact = next(r for r in self.db.get_all_memories(USER) if r["slot"]=="hobby")
+        self.assertEqual("model_inferred",fact["fact_source"])
         self.assertIn("fact_overreach",find_response_violations("标着待确认。","我做哪一行？"))
 
     def test_relationship_is_independent_of_remembered_story(self):

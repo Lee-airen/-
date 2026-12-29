@@ -546,6 +546,7 @@ def find_response_violations(
     handoff_hint: str = "",
     greeting_prefix: Optional[str] = None,
     separated: bool = False,
+    only_clues: bool = False,
 ) -> list[str]:
     """
     高置信检查生成草稿是否明显违反本轮硬约束。
@@ -564,7 +565,10 @@ def find_response_violations(
     if (separated and "刚才" not in user_message and
             re.search(r"刚才|刚刚|刚(?:跟我|和我|说的|说过|告诉我|聊过|提过|记下|跟你记)", text)):
         violations.append("fact_overreach")
-    if re.search(r"模型(?:推断|猜的|抽取)|标着.{0,3}待确认|记忆槽位", text):
+    if only_clues and re.search(r"你(?:自己|上次|以前|之前|还|也|好像|当时|跟我)*"
+                                r"(?:提过|说过|说的|告诉过|不太确定|说得)|资料里|档案里|标着", text):
+        violations.append("fact_overreach")
+    elif re.search(r"模型(?:推断|猜的|抽取)|标着.{0,3}待确认|记忆槽位", text):
         violations.append("fact_overreach")
 
     # 1) 事实边界：无论什么状态都检查；问句不算断言，已在历史/档案/摘要/用户话中出现过的词不算新编。

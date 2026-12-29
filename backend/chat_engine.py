@@ -941,9 +941,12 @@ class ChatEngine:
         recall_hint, handoff_hint = context["recall_hint"], context["handoff_hint"]
         requested = question_slots(user_message)
         structured = [r for r in context["selected"] if r["source_type"] == "structured"]
-        only_clues = any(r["slot"] in requested and r["usage"] == "confirm" for r in structured)
+        # Guesses may support a question but must not be presented as the user's own words.
+        clues = [r for r in structured if r["slot"] in requested and r["usage"] == "confirm"]
+        only_clues = bool(clues) and not any(
+            r["slot"] in requested and r["usage"] != "confirm" for r in structured)
         profile_card = self._build_user_profile_card(user_id, [
-            row["line"].replace("模型推断，待确认", "不太确定") for row in structured
+            row["line"] for row in structured if row not in clues
         ])
         if context["selected"]:
             profile_card += (
@@ -1080,17 +1083,18 @@ class ChatEngine:
         if not intent.quiet and (requested or re.search(
                 r"记得|记不记得|来着|说过|提过|我.{0,14}(?:什么|哪|啥|谁|怎么|多少|几点|几个|干嘛)", user_message)):
             guidance = (
-                "知夏在问他自己的事。先用知夏资料里的具体词回答，别拿小星的经历作答。"
-                "没有依据就说不清楚，指代不明先澄清。不补写共同往事、当时的心情或记忆操作。"
+                "知夏在问他自己的事。只答有依据的部分，别拿小星的经历作答。"
+                "缺少细节就说不清楚，指代不明先澄清。不补写共同往事、当时的心情或记忆操作。"
             )
-            if only_clues:
+            if clues:
                 guidance += (
-                    "相关线索不确定。就用线索里的具体内容向他简短求证，像『我猜是……，对吗？』。"
-                    "别说他曾经告诉过你，不照读标记，也不把偏好说成习惯或把计划说成结果。"
+                    "\n下面只是小星自己的猜想，没有对应的用户原话。用具体内容简短求证即可。"
+                    "不讲依据，不说谁说过什么，不讨论对方是否确定。保留喜好或计划的原意。\n"
+                    + "\n".join("小星猜知夏的" + r["memory"] for r in clues)
                 )
             elif separated:
                 guidance += "直接说内容即可，别加『你刚说的』等时间描述。"
-            messages.append({"role":"system","content":guidance})
+            messages.append({"role": "system", "content": guidance})
 
         # 加入当前用户消息
         messages.append({"role": "user", "content": user_message})
@@ -1098,6 +1102,7 @@ class ChatEngine:
         self._turn_meta[user_id] = {
             "history_cutoff": max((m.get("ts", 0) or 0 for m in history), default=0),
             "separated": separated,
+            "only_clues": only_clues,
             "intent": intent.mode or intent.exit,
             "relationship_status": relationship_update["status"],
             "transition_changed": relationship_update["changed"],
@@ -1149,6 +1154,7 @@ class ChatEngine:
             reply,
             user_message,
             separated=bool(meta.get("separated")),
+            only_clues=bool(meta.get("only_clues")),
             relationship_status=meta.get("relationship_status", self.relationship_state.get_status(user_id)),
             history=history,
             transition_changed=bool(meta.get("transition_changed", False)),

@@ -994,7 +994,7 @@ class MemoryManager:
             "id": uuid.uuid4().hex[:12],
             "slot": slot,
             "value": value,
-            "raw": raw,
+            "raw": raw or value,
             "ts": stamp,
             "origin": origin,
             "recorded_at": _recorded_at_iso(stamp),
@@ -1087,7 +1087,7 @@ class MemoryManager:
                         and 0 < reference_ts <= stamp):
                     reference_date = datetime.fromtimestamp(reference_ts, ZoneInfo("Asia/Shanghai")).date().isoformat()
                 count, did_change = self._apply_fact(
-                    user_id, current, slot, value, raw or value, ORIGIN_LLM, stamp, expires_at, reference_date
+                    user_id, current, slot, value, raw, ORIGIN_LLM, stamp, expires_at, reference_date
                 )
                 full |= count is None
                 added += count or 0
