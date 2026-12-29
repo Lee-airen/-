@@ -18,4 +18,16 @@ python -m acceptance.p1_report baseline_v2 --compare candidate_v1 --out comparis
 
 报告工具校验输入、时间、模式和初始关系。传输失败、空回复和样本缺失会中止生成。summary.md 是检查统计。只给评审人 blind.md，保留 key.json 到评分锁定之后。单版只有逐维评分，双版每题独立打乱左右，整条轨迹保持同一顺序。四组分支拆为八题，每题只比较同一条件下的两版回复。分支只有一轮，无法判断的维度填 NA。AI 与真人意见分别记录，不相加。
 
-本地 holdout-v1.json 三条轨迹沿用开发轨迹的七个时间点，按文件顺序分别对应暗恋、朋友和恋爱。定版前不参与运行和调参。P1-3 修复并发后移除 test_concurrent_poll_sends_once 的 expectedFailure 标记，再以单次发送为通过条件。
+本地 holdout-v1.json 三条轨迹沿用开发轨迹的七个时间点，按文件顺序分别对应暗恋、朋友和恋爱。定版前不参与运行和调参。本轮已经开封，后续验收需另建封存集。并发测试已改为核验仅生成一次、仅交付一次。
+
+## 整体验收
+
+从 backend 运行，默认只做离线检查。后两个命令消耗 API 额度。常规套件输出到 acceptance/runs 和 acceptance/reports，连续性题面和私有映射输出到 acceptance/p1。仓库不包含封存题与旧版原始样本，封存命令须在有原文件的评测环境运行。
+
+```powershell
+python -B -m acceptance.p1_verify
+python -B -m acceptance.p1_verify --live --tag candidate_v2
+python -B -m acceptance.p1_verify --live --holdout --tag sealed_run
+```
+
+常规评测中 manual 表示需要阅读回复。请分别报告 pass、fail 和 manual。判断长期记忆是否落盘须同时核对状态，不可仅看回复中的关键词。
