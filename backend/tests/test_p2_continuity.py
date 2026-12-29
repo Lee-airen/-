@@ -64,6 +64,8 @@ class Continuity(unittest.TestCase):
             self.assertFalse(self.engine.generate_proactive_message(USER,"daily")["message"])
 
     def test_stale_attribution(self):
+        for draft in ("你前两天刚自己说的。","你不是刚说了喜欢做模型吗？"):
+            self.assertIn("fact_overreach",find_response_violations(draft,"我的爱好是什么？",separated=True))
         self.assertIn("fact_overreach",find_response_violations("你刚跟我说过。","我喜欢什么？",separated=True))
         self.assertIn("fact_overreach",find_response_violations("这是你自己刚说的。","我现在喜欢什么？",separated=True))
 
@@ -73,6 +75,9 @@ class Continuity(unittest.TestCase):
         self.assertIn("钟表师",str(messages))
         self.assertNotIn("模型推断，待确认",str(messages))
         self.assertIn("求证",messages[-2]["content"])
+        self.assertIn("钟表师",messages[-2]["content"])
+        self.assertIn("请他确认",messages[-2]["content"])
+        self.assertNotIn("缺少细节",messages[-2]["content"])
         self.assertNotIn("钟表师",messages[0]["content"])
         self.assertIn("fact_overreach",self.engine._reply_quality_violations(
             USER,"我做哪一行？","你之前说过是钟表师。"))

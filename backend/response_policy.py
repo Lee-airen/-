@@ -563,7 +563,7 @@ def find_response_violations(
     greeting = (not low_energy and not farewell) and is_greeting_message(user_message)
     violations = []
     if (separated and "刚才" not in user_message and
-            re.search(r"刚才|刚刚|刚(?:跟我|和我|说的|说过|告诉我|聊过|提过|记下|跟你记)", text)):
+            re.search(r"刚才|刚刚|刚(?:自己)?(?:跟我|和我|说[的过了]|告诉我|聊过|提过|记下|跟你记)", text)):
         violations.append("fact_overreach")
     if only_clues and re.search(r"你(?:自己|上次|以前|之前|还|也|好像|当时|跟我)*"
                                 r"(?:提过|说过|说的|告诉过|不太确定|说得)|资料里|档案里|标着", text):
