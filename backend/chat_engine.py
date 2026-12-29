@@ -1056,8 +1056,12 @@ class ChatEngine:
             previous_time = datetime.fromtimestamp(previous_ts, SHANGHAI_TZ)
             messages.append({"role": "system", "content": (
                 f"上一条用户消息来自 {previous_time:%Y-%m-%d %H:%M}，已隔了一段时间。"
-                "不用“刚才”指代旧对话。以前说的今天、明天和当时的感受只属于当时。"
-                "他问记得什么时只答有依据的部分，不补充你猜测的心情变化。"
+                "旧对话里的相对日期和心情只属于当时。引用时说上次或直接说事情，不用刚才、刚说过、今天来指代。"
+            )})
+        if not intent.quiet and re.search(r"记得|记不记得|来着|说过|提过|我.{0,14}(?:什么|哪|啥|谁|怎么|多少|几点|几个|干嘛)", user_message):
+            messages.append({"role": "system", "content": (
+                "回答关于知夏的问题，先说有依据的答案，沿用他自己的具体说法。只知道偏好时，不肯定他的习惯、动机或效果。"
+                "不补写当时的反应、共同经历或提醒他记忆操作。缺依据就直说不清楚，指代不明先问他指哪件事。"
             )})
         response_policy = build_turn_response_policy(
             user_message,

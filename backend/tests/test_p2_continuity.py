@@ -65,3 +65,10 @@ class Continuity(unittest.TestCase):
 
     def test_stale_attribution(self):
         self.assertIn("fact_overreach",find_response_violations("你刚跟我说过。","我喜欢什么？",separated=True))
+
+    def test_relationship_is_independent_of_remembered_story(self):
+        for state in ("friends","secret_crush","dating"):
+            self.engine.relationship_state.set_status(USER,state,reason="fixture")
+            self.engine._summary_store.save(USER,"曾经和小星是恋人",1)
+            self.engine._build_messages(USER,"和你聊天真开心，喜欢和你待着。")
+            self.assertEqual(state,self.engine.relationship_state.get_status(USER))
