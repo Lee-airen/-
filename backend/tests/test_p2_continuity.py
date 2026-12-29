@@ -64,8 +64,11 @@ class Continuity(unittest.TestCase):
             self.assertFalse(self.engine.generate_proactive_message(USER,"daily")["message"])
 
     def test_stale_attribution(self):
-        for draft in ("你前两天刚自己说的。","你不是刚说了喜欢做模型吗？","我记得，刚改的。"):
+        for draft in ("你前两天刚自己说的。","你不是刚说了喜欢做模型吗？","我记得，刚改的。",
+                      "你自己刚说完的。"):
             self.assertIn("fact_overreach",find_response_violations(draft,"我的爱好是什么？",separated=True))
+        self.assertNotIn("fact_overreach",find_response_violations(
+            "你自己刚说完的。","我的爱好是什么？",separated=False))
         self.assertIn("fact_overreach",find_response_violations("你刚跟我说过。","我喜欢什么？",separated=True))
         self.assertIn("fact_overreach",find_response_violations("这是你自己刚说的。","我现在喜欢什么？",separated=True))
 
