@@ -223,7 +223,13 @@ def _clean_value(value: str) -> str:
 
 def _recorded_at_iso(ts: float) -> str:
     """把记忆记录时间转成带本机时区偏移的 ISO 字符串，便于溯源和界面显示。"""
-    return datetime.fromtimestamp(float(ts)).astimezone().isoformat(timespec="seconds")
+    try:
+        recorded = datetime.fromtimestamp(float(ts)).astimezone()
+    except (ValueError, OSError, OverflowError):
+        # Windows local time conversion can fail near the Unix epoch.
+        from datetime import timedelta, timezone
+        recorded = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=float(ts))
+    return recorded.isoformat(timespec="seconds")
 
 
 def _metadata(fact):
@@ -246,6 +252,8 @@ def _format_memory(fact):
     label = SLOT_LABELS.get(fact["slot"], "信息")
     if fact.get("reference_date"):
         label += f"（{fact['reference_date']} 提及）"
+    if fact["slot"] == "dislike" and fact["value"].startswith(("不吃", "不喝", "不爱", "不喜欢")):
+        label = "饮食限制" if fact["value"].startswith(("不吃", "不喝")) else "个人偏好"
     return f"{label}：{fact['value']}"
 
 
@@ -318,7 +326,7 @@ def _is_durable_goal(value: str) -> bool:
 def _has_goal_signal(value):
     return bool(re.search(
         r"长期|坚持|持续|每[天周月年日]|每个|半年|[一二三四五六七八九十两\d]+个?[年月]|"
-        r"^学(?!校|院|生)|^练|掌握|精通|钻研|研究|提升|提高|养成|培养|成为|^当|从事|从业|"
+        r"^(?:系统|深入|认真)?学(?!校|院|生)|^练|掌握|精通|钻研|研究|提升|提高|养成|培养|成为|^当|从事|从业|"
         r"考研|考证|考取|考上|通过.{1,8}级|备考|读研|读博|申请.{0,8}(?:大学|留学|研究生)|求职|找工作|换工作|转行|"
         r"减重|减肥|攒钱|存钱|创业|开店|开一.{1,8}店|开工作室|完成一部|写一[本部]|出版|创作|开发|攻读",
         value))
@@ -330,7 +338,8 @@ def _match_goal(clause: str, has_future: bool) -> Optional[str]:
     if match:
         aux = match.group("aux")
         rest = _clean_value(match.group("rest"))
-        if not _has_goal_signal(rest) and aux != "坚持":
+        explicit = "目标" in aux and re.match(r"^(?:跑完|完成|取得|拿到|达到|学成|实现|攻克)", rest)
+        if not _has_goal_signal(rest) and aux != "坚持" and not explicit:
             return None
         if aux in ("准备", "坚持"):
             if not _is_durable_goal(rest):
@@ -393,7 +402,7 @@ def _extract_facts(message: str) -> list[tuple[str, str]]:
     Returns:
         [(slot, value), ...]，按消息中的出现顺序返回
     """
-    if privacy.blocked(message) or "开玩笑" in message:
+    if privacy.blocked(message) or re.search(r"开玩笑|台词|剧本里|假如|假设|如果我", message):
         return []
     message = privacy.authorized_text(message)
     found = []
@@ -712,6 +721,12 @@ class MemoryManager:
         with self._lock:
             return self._epochs.get(uid, 0)
 
+    def outdated(self, uid, text, *, at=None):
+        """Reject stale context without treating a correction as a deletion."""
+        with self._lock:
+            return any(f["slot"] != "year" and f["value"] in text and
+                       (at is None or at < f["replaced_at"]) for f in self._archive.get(uid, []))
+
     def suppressed(self, uid, text, *, at=None):
         with self._lock:
             for mark in self._deleted.get(uid, []):
@@ -742,6 +757,7 @@ class MemoryManager:
         return True
 
     def _archive_replaced(self, uid, previous, replacement):
+        self._epochs[uid] = self.epoch(uid) + 1
         corrected = re.search(r"记错|说错|更正|纠正|弄错|搞错", replacement.get("raw", ""))
         status = "corrected" if corrected else "superseded"
         row = dict(previous, status=status, replaced_at=replacement["ts"])
@@ -861,24 +877,14 @@ class MemoryManager:
         with self._lock:
             if not self._allowed(user_id, slot, value, raw):
                 return False
-            facts = self._users.setdefault(user_id, [])
+            facts = self._prune_expired(self._users.setdefault(user_id, []))
             current = next((f for f in facts if f["slot"] == slot), None)
             if current and current.get("value") == value:
                 return False
 
-            facts = [f for f in facts if f["slot"] != slot]
-            stamp = time.time()
-            facts.append({
-                "id": uuid.uuid4().hex[:12],
-                "slot": slot,
-                "value": value,
-                "raw": raw or value,
-                "ts": stamp,
-                "origin": origin,
-                "recorded_at": _recorded_at_iso(stamp),
-            })
-            if current:
-                self._archive_replaced(user_id, current, facts[-1])
+            _, changed = self._apply_fact(user_id, facts, slot, value, raw or value, origin, time.time())
+            if not changed:
+                return False
             self._users[user_id] = facts
             self._redact_evidence(user_id)
             self._save()
@@ -907,10 +913,28 @@ class MemoryManager:
 
     # ---------- 写入 ----------
 
+    def _evictable(self, uid, facts):
+        events = self.events.rows.get(uid, {})
+        def priority(f):
+            if events.get(f["id"], {}).get("status") in CLOSED:
+                return 0
+            if f["slot"] in SINGLE_VALUE_SLOTS | EXPIRING_SLOTS | {"goal"}:
+                return 2
+            return 1
+        victim = min(facts, key=lambda f: (priority(f), f["ts"]), default=None)
+        return victim if victim and priority(victim) < 2 else None
+
+    def at_capacity(self, uid):
+        with self._lock:
+            rows = self._prune_expired(self._users.get(uid, []))
+            return len(rows) >= self.MAX_FACTS_PER_USER and self._evictable(uid, rows) is None
+
     def _apply_fact(self, user_id, facts: list, slot: str, value: str, raw: str,
                     origin: str, stamp: float, expires_at: Optional[float] = None,
                     reference_date=None) -> tuple:
-        """把一条事实合并进 facts 列表（原地修改），返回 (新增条数, 是否有变化)。"""
+        """合并一条事实。容量冲突返回 (None, False)，不挂接事件或修改旧记录。"""
+        if expires_at is not None and expires_at <= stamp:
+            return 0, False
         previous = []
         changed = False
         # 只对明确等价的值做互斥纠正。
@@ -959,6 +983,12 @@ class MemoryManager:
             if len(facts) != before:
                 changed = True
 
+        if len(facts) >= self.MAX_FACTS_PER_USER:
+            victim = self._evictable(user_id, facts)
+            if victim is None:
+                print("[WARN] 长期记忆容量已满，未新增事实", flush=True)
+                return None, False
+            facts.remove(victim)
         record = {
             "id": uuid.uuid4().hex[:12],
             "slot": slot,
@@ -985,6 +1015,7 @@ class MemoryManager:
     def store_facts(self, user_id: str, messages: list[dict]) -> dict:
         """只处理结构化事实层，供对话结束时同步落盘。"""
         added = 0
+        full = False
         changed = False
         with self._lock:
             facts = self._prune_expired(self._users.setdefault(user_id, []))
@@ -994,8 +1025,9 @@ class MemoryManager:
                     continue
                 content = msg.get("content") or ""
                 if privacy.opt_out(content):
+                    self._users[user_id] = facts
                     self.forget(user_id, content)
-                    facts = self._users[user_id]
+                    facts = list(self._users[user_id])
                     continue
                 stamp = time.time()
                 for slot, value in _extract_facts(content):
@@ -1004,18 +1036,17 @@ class MemoryManager:
                     count, did_change = self._apply_fact(
                         user_id, facts, slot, value, content, ORIGIN_USER_MESSAGE, stamp
                     )
-                    added += count
+                    full |= count is None
+                    added += count or 0
                     changed = changed or did_change
 
-            if len(facts) > self.MAX_FACTS_PER_USER:
-                facts = sorted(facts, key=lambda f: f.get("ts", 0))[-self.MAX_FACTS_PER_USER:]
             facts = self._prune_expired(facts)
             self._users[user_id] = facts
             if changed:
                 self._redact_evidence(user_id)
                 self._save()
 
-        return {"status": "ok", "memories_added": added}
+        return {"status": "capacity" if full else "ok", "memories_added": added}
 
     def store_llm_facts(self, user_id: str, facts: list, raw: str = "", *, epoch=None) -> dict:
         """写入小模型抽取的事实（只含 high 置信），与规则层共用去重/覆盖规则。
@@ -1023,6 +1054,7 @@ class MemoryManager:
         facts: [{"slot": "...", "value": "...", "expires_at": 可选时间戳}]
         """
         added = 0
+        full = False
         changed = False
         stamp = time.time()
         with self._lock:
@@ -1030,7 +1062,7 @@ class MemoryManager:
                 return {"status": "suppressed", "memories_added": 0}
             current = self._prune_expired(self._users.setdefault(user_id, []))
             for item in facts or []:
-                if not isinstance(item, dict):
+                if not isinstance(item, dict) or item.get("confidence", "high") != "high":
                     continue
                 slot = str(item.get("slot") or "").strip()
                 value = _clean_value(item.get("value"))
@@ -1056,18 +1088,17 @@ class MemoryManager:
                 count, did_change = self._apply_fact(
                     user_id, current, slot, value, raw or value, ORIGIN_LLM, stamp, expires_at, reference_date
                 )
-                added += count
+                full |= count is None
+                added += count or 0
                 changed = changed or did_change
 
-            if len(current) > self.MAX_FACTS_PER_USER:
-                current = sorted(current, key=lambda f: f.get("ts", 0))[-self.MAX_FACTS_PER_USER:]
             current = self._prune_expired(current)
             self._users[user_id] = current
             if changed:
                 self._redact_evidence(user_id)
                 self._save()
 
-        return {"status": "ok", "memories_added": added}
+        return {"status": "capacity" if full else "ok", "memories_added": added}
 
     def store_semantic(self, user_id: str, messages: list[dict], *, epoch=None) -> dict:
         """只写入可选的 Mem0 语义层；未启用时直接跳过。"""

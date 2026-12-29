@@ -496,7 +496,9 @@ class ChatEngine:
         for row in self._get_history(user_id):
             text = row.get("content", "")
             hidden = privacy.blocked(text) or (
-                self.memory_manager and self.memory_manager.suppressed(user_id, text, at=row.get("ts"))
+                self.memory_manager and (
+                    self.memory_manager.suppressed(user_id, text, at=row.get("ts"))
+                    or self.memory_manager.outdated(user_id, text, at=row.get("ts")))
             )
             if row.get("role") == "user":
                 hide_reply = hidden
@@ -544,7 +546,9 @@ class ChatEngine:
             history = self._memory_history(user_id)
         info = self._summary_store.get(user_id)
         if (not info or privacy.blocked(info.get("summary"))
-                or (self.memory_manager and self.memory_manager.suppressed(user_id, info.get("summary", "")))):
+                or (self.memory_manager and (
+                    self.memory_manager.suppressed(user_id, info.get("summary", ""))
+                    or self.memory_manager.outdated(user_id, info.get("summary", ""), at=info.get("covered_ts"))))):
             return None, list(history)
         covered_ts = info.get("covered_ts", 0.0)
         return info, [
@@ -966,6 +970,8 @@ class ChatEngine:
             )
         elif privacy.blocked(user_message):
             system_prompt += "\n本轮不写入长期记忆。若对方要求记住，请说明隐私信息不能这样保存，不要复述凭据。"
+        elif self.memory_manager and self.memory_manager.at_capacity(user_id):
+            system_prompt += "\n长期记忆已满，不能承诺已保存。若对方要求新增记忆，说明需先腾出空间。"
         summary, recent_history = self._history_for_model(user_id)
         if intent.quiet or intent.topic_paused:
             summary = None

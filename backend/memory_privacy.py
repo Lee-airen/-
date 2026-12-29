@@ -4,6 +4,7 @@ import re
 import unicodedata
 
 _OPT_OUT = re.compile(
+    r"(?:别|不要)把.{1,32}(?:放进|存入|写进|加入)(?:长期)?记忆|"
     r"(?<!特)别(?:再|给我)?记(?!错)(?:住|录|下)?|不要(?:再)?(?:记(?!错)(?:住|录|下)?|保存|存储)|不用记住?|不许记住?|不想让你记住?|"
     r"(?<!别)(?<!不要)(?<!我)(?<!会)忘掉|忘了吧|请忘记|删除(?:这条|关于|我的)?记忆|别保存|不要存|别存|别放进记忆"
 )
@@ -35,6 +36,9 @@ def blocked(text):
 
 def target(text, previous=""):
     """Only resolve a bare reference to the immediately preceding user turn."""
+    wrapped = re.fullmatch(r"(?:请)?(?:别|不要)把(.+?)(?:这件事|的事)?(?:放进|存入|写进|加入)(?:长期)?记忆[。！]?", text)
+    if wrapped:
+        return wrapped[1]
     rest = _OPT_OUT.sub("", text).strip(" ，。！,")
     if _GENERIC.fullmatch(rest):
         return previous
