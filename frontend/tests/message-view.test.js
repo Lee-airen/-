@@ -356,6 +356,24 @@ test('轮询到主动消息时追加为小星气泡，没有消息时不打扰',
   assert.equal(bots[0].querySelector('.bubble').textContent, '突然想起你说的面试，后来怎么样啦？');
 });
 
+test('主动消息并发轮询、重复回执和历史恢复只显示一次', async () => {
+  const { window } = createApp();
+  let calls = 0;
+  window.api.pollProactive = async () => {
+    calls++;
+    return { message: '早呀。', message_id: 'one' };
+  };
+  await Promise.all([window.pollProactive(), window.pollProactive()]);
+  assert.equal(calls, 1);
+  await window.pollProactive();
+  window.api.getHistory = async () => ({
+    messages: [{ role: 'assistant', content: '早呀。', message_id: 'one' }],
+  });
+  await window.loadHistory();
+  assert.equal(window.document.querySelectorAll('#messages .message.bot').length, 1);
+  window.close();
+});
+
 test('中文输入法组合态 Enter 不触发发送，普通 Enter 正常发送', async () => {
   const dom = createApp();
   const { window } = dom;

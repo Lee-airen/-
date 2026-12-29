@@ -958,16 +958,27 @@ function addBotMessageWithPauses(text, timeStr) {
   });
 }
 
+const proactiveIds = new Set();
+let pollingProactive = false;
+
 async function pollProactive() {
+  if (pollingProactive || state.settings?.proactive_enabled === false) return;
   if (state.isSending || !window.api || typeof window.api.pollProactive !== 'function') return;
   if (typeof document !== 'undefined' && document.hidden) return;
   try {
-    const result = await window.api.pollProactive(state.userId);
+    pollingProactive = true;
+    const userId = state.userId;
+    const result = await window.api.pollProactive(userId);
     if (!result || !result.message) return;
+    if (userId !== state.userId || state.settings?.proactive_enabled === false) return;
+    if (result.message_id && proactiveIds.has(result.message_id)) return;
+    if (result.message_id) proactiveIds.add(result.message_id);
     addBotMessageWithPauses(result.message, getTimeStr());
     if (result.emotion) applyEmotionMeta(result.emotion);
   } catch (error) {
     /* 轮询失败不打扰用户，下次再试 */
+  } finally {
+    pollingProactive = false;
   }
 }
 
@@ -979,6 +990,8 @@ async function loadHistory() {
       return 0;
     }
     for (const m of result.messages) {
+      if (m.message_id && proactiveIds.has(m.message_id)) continue;
+      if (m.message_id) proactiveIds.add(m.message_id);
       if (m.role === 'user' || m.role === 'assistant') {
         addMessage(
           m.role === 'user' ? 'user' : 'bot',

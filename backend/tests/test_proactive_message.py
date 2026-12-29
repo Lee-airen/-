@@ -2,6 +2,7 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -31,9 +32,15 @@ class _FakeMemory:
         self.items = []
 
     def add(self, fact_id, memory, slot, recorded_at):
+        stamp = datetime.fromisoformat(recorded_at).timestamp()
         self.items.append({
             "id": fact_id, "memory": memory, "slot": slot, "recorded_at": recorded_at,
+            "event": dict(window=[stamp, stamp+3600], status="open", kind=slot,
+                          revision=0, valid_until=stamp+9*86400),
         })
+
+    def mark_followed(self, *args):
+        pass
 
     def get_all_memories(self, user_id):
         return list(self.items)
@@ -46,6 +53,7 @@ class _FakeEngine:
         self.memory_manager = _FakeMemory()
         self._settings = {"proactive_enabled": enabled}
         self.generated = []
+        self.delivery_lock = threading.RLock()
         self.generate_result = {"message": "突然想起你说的面试，后来怎么样啦？"}
 
     def get_settings(self, user_id):
@@ -57,7 +65,16 @@ class _FakeEngine:
     def get_emotion(self, user_id):
         return {"mood": "gentle"}
 
-    def generate_proactive_message(self, user_id, kind, detail="", window=""):
+    def delivery_state(self, user_id):
+        return {}
+
+    def delivery_token(self, user_id):
+        return len(self._get_history(user_id))
+
+    def _commit_assistant_history(self, user_id, text, **kwargs):
+        return True
+
+    def generate_proactive_message(self, user_id, kind, detail="", window="", **kwargs):
         self.generated.append({"kind": kind, "detail": detail, "window": window})
         if self.generate_result is None:
             return {"message": "", "emotion": self.get_emotion(user_id)}
@@ -115,7 +132,7 @@ class ProactivePlanTests(unittest.TestCase):
     def test_followup_selected_and_marked_once(self):
         now = _sh_dt(23, 15, 0)
         recorded = (now - timedelta(hours=20)).isoformat()
-        self.engine.memory_manager.add("f1", "近期事件：明天面试", "recent_event", recorded)
+        self.engine.memory_manager.add("f1", "近期事件：昨晚面试", "recent_event", recorded)
         self.engine.histories["u1"] = [
             {"role": "user", "content": "今天有点累", "ts": (now - timedelta(hours=2)).timestamp()},
         ]
@@ -221,7 +238,7 @@ class ProactiveGenerationTests(unittest.TestCase):
         self.assertEqual(parts[1], "今天也慢慢来，")
         self.assertEqual(parts[2], "别急。\n第三句。\n第四句。")
 
-    def test_generate_falls_back_on_forbidden_or_empty(self):
+    def test_generate_stays_silent_on_forbidden_or_empty(self):
         for raw in ("作为AI我不能主动发消息", "   "):
             with self.subTest(raw=raw):
                 engine = self.engine
@@ -230,19 +247,18 @@ class ProactiveGenerationTests(unittest.TestCase):
                     engine.client.chat.completions, "create", return_value=self._response(raw)
                 ):
                     result = engine.generate_proactive_message("u1", "followup", detail="约定：寒假看电影")
-                self.assertIn("突然想起", result["message"])
-                self.assertEqual(engine._get_history("u1")[-1]["content"], result["message"])
+                self.assertFalse(result["message"])
+                self.assertEqual(engine._get_history("u1"), [])
 
-    def test_generate_falls_back_on_api_error(self):
+    def test_generate_stays_silent_on_api_error(self):
         with mock.patch.object(
             self.engine.client.chat.completions,
             "create",
             side_effect=RuntimeError("network down"),
         ):
             result = self.engine.generate_proactive_message("u1", "daily", window="morning")
-        self.assertEqual(result["message"], "早呀。\n今天也慢慢来，不用急。")
-        self.assertEqual(self.engine._get_history("u1")[-1]["role"], "assistant")
-        self.assertEqual(self.engine._get_history("u1")[-1]["content"], result["message"])
+        self.assertFalse(result["message"])
+        self.assertEqual(self.engine._get_history("u1"), [])
 
 
 class ProactiveSettingsTests(unittest.TestCase):

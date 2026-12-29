@@ -47,21 +47,24 @@ class ContinuityTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 report(base, Path(tmp)/"bad", other)
 
-    @unittest.expectedFailure  # P1-3: remove when poll reserves the send atomically.
     def test_concurrent_poll_sends_once(self):
         with tempfile.TemporaryDirectory() as tmp:
             engine = Mock()
+            engine.delivery_lock = threading.RLock()
+            engine.delivery_state.return_value = {}
             engine.get_settings.return_value = {"proactive_enabled": True}
             engine._get_history.return_value = []
             engine.memory_manager.get_all_memories.return_value = [
-                dict(id="t", slot="recent_event", memory="近期事件：下周去参赛",
+                dict(id="t", slot="recent_event", memory="近期事件：昨日参赛",
+                     event=dict(status="open", kind="recent_event", revision=0,
+                                window=[0, START.timestamp()-1], valid_until=START.timestamp()+86400),
                      recorded_at=(START-timedelta(hours=13)).isoformat())]
             service = ProactiveService(engine, data_dir=tmp)
             barrier = threading.Barrier(2)
 
             def send(*args, **kwargs):
                 try:
-                    barrier.wait(timeout=2)
+                    barrier.wait(timeout=0.3)
                 except threading.BrokenBarrierError:
                     pass
                 return {"message": "模拟消息"}
@@ -70,3 +73,4 @@ class ContinuityTests(unittest.TestCase):
             with ThreadPoolExecutor(2) as pool:
                 results = list(pool.map(lambda _: service.poll("user", START), range(2)))
             self.assertEqual(sum(bool(v["message"]) for v in results), 1)
+            engine.generate_proactive_message.assert_called_once()

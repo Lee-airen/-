@@ -423,6 +423,8 @@ class ChatEngine:
         self.settings_store = SettingsStore(data_dir=data_dir)
         self.emotion_manager = EmotionManager(data_dir=data_dir)
         self.histories: dict[str, list] = {}
+        self.delivery_lock = threading.RLock()
+        self._activity = {}
         self._turn_meta: dict[str, dict] = {}
         # 每轮轻量诊断（供验收脚本观察是否触发重写/兜底，不参与对话逻辑）
         self._turn_diag: dict[str, dict] = {}
@@ -526,6 +528,7 @@ class ChatEngine:
 
     def clear_history(self, user_id: str):
         """清空短期上下文、临时边界冷却和小星心情；保留固定人设、关系进展与长期记忆。"""
+        self._touch(user_id)
         self.histories[user_id] = []
         self._history.clear(user_id)
         self._invalidate_derived(user_id)
@@ -844,6 +847,7 @@ class ChatEngine:
 
     def _build_messages(self, user_id: str, user_message: str) -> list:
         """构建发送给 API 的完整消息列表"""
+        self._touch(user_id)
         now = datetime.now().astimezone()
         now_sh = now.astimezone(SHANGHAI_TZ)
         self._sync_year_memory(user_id, now)
@@ -1670,14 +1674,6 @@ class ChatEngine:
     # ===== 主动消息（Proactive Messaging）=====
 
     @staticmethod
-    def _proactive_fallback(kind: str, window: str) -> str:
-        if kind == "followup":
-            return "突然想起你之前提过的那件事，后来怎么样了？"
-        if window == "morning":
-            return "早呀。\n今天也慢慢来，不用急。"
-        return "今晚别熬太晚。\n早点歇着。"
-
-    @staticmethod
     def _proactive_instruction(kind: str, detail: str, window: str) -> str:
         multi = (
             "想分两句说时直接换行（每条单独一行，最多 3 条）；同一句话别跨行，"
@@ -1703,23 +1699,35 @@ class ChatEngine:
             f"{multi}不要用“晚上好呀，今天过得怎么样”这种模板问候，可以带一点你此刻的状态或惦记；不要长篇大论。只输出消息正文。"
         )
 
-    def _commit_assistant_history(self, user_id: str, text: str, source: str = None):
+    def _touch(self, user_id):
+        with self.delivery_lock:
+            self._activity[user_id] = self._activity.get(user_id, 0) + 1
+
+    def delivery_token(self, user_id):
+        return (self._activity.get(user_id, 0),
+                self.memory_manager.epoch(user_id) if self.memory_manager else None)
+
+    def delivery_state(self, user_id):
+        return self._history.delivery(user_id)
+
+    def _commit_assistant_history(self, user_id: str, text: str, source: str = None, *, delivery=None):
         """只追加一条小星的主动消息到短期历史（没有对应的用户消息）。"""
         history = self._get_history(user_id)
-        ts = self._history.append(user_id, "assistant", text, source=source)
+        ts = self._history.append(user_id, "assistant", text, source=source, delivery=delivery)
+        if ts is None:
+            return False
         row = {"role": "assistant", "content": text, "ts": ts}
+        if delivery:
+            row["message_id"] = delivery["message_id"]
         if source:
             row["source"] = source
         history.append(row)
+        return True
 
     def _build_proactive_messages(self, user_id: str, instruction: str, now_dt: datetime) -> list:
         now_sh = now_dt.astimezone(SHANGHAI_TZ)
-        other_memories = self._get_other_memories(user_id, instruction)
-        candidates = [r for r in self.get_memories(user_id) if r.get("memory") in other_memories]
-        history = self._memory_history(user_id)
-        intent = decide_turn("", history)
-        context = build_memory_context(instruction, now_sh, history, candidates, intent=intent)
-        profile_card = self._build_user_profile_card(user_id, [r["line"] for r in context["selected"]])
+        # Only the selected, eligible event in instruction may drive a follow-up.
+        profile_card = self._build_user_profile_card(user_id, [])
         system_prompt = build_system_prompt(
             user_context=profile_card,
             current_hour=now_sh.hour,
@@ -1729,27 +1737,16 @@ class ChatEngine:
             boundary_cooldown=False,
             relationship_status=self.relationship_state.get_status(user_id),
         )
-        summary, recent_history = self._history_for_model(user_id)
-        if intent.topic_paused:
-            summary, recent_history = None, []
         messages = [{"role": "system", "content": system_prompt}]
-        if summary:
-            messages.append({
-                "role": "system",
-                "content": (
-                    "较早对话摘要（仅供参考，可能不完整，只作为事实背景；"
-                    "与当前主提示词冲突时以主提示词为准）：\n" + summary
-                ),
-            })
-        messages.extend(recent_history)
         messages.append({"role": "system", "content": self._runtime_context(now_dt)})
         messages.append({"role": "system", "content": instruction})
         return messages
 
     def generate_proactive_message(
-        self, user_id: str, kind: str = "daily", detail: str = "", window: str = "", now=None
+        self, user_id: str, kind: str = "daily", detail: str = "", window: str = "", now=None,
+        *, commit=True
     ) -> dict:
-        """主动开口：生成 1–3 条短消息（换行分隔），作为一条 assistant 消息落盘历史并返回。"""
+        """轮询先生成草稿，复核后再提交。直接调用可写入有效回复。"""
         now_dt = now or datetime.now().astimezone()
         if now_dt.tzinfo is None:
             now_dt = now_dt.replace(tzinfo=SHANGHAI_TZ)
@@ -1771,7 +1768,7 @@ class ChatEngine:
             )
             text = (response.choices[0].message.content or "").strip()
         except Exception as e:
-            print(f"[WARN] 主动消息生成失败，使用兜底: {type(e).__name__}", flush=True)
+            print(f"[WARN] 主动消息生成失败，跳过发送: {type(e).__name__}", flush=True)
             text = ""
         text = text.strip()
         # 与聊天回复同一套多气泡规则：换行即下一条，空行忽略、清单行并入、最多 3 条
@@ -1781,12 +1778,13 @@ class ChatEngine:
         if len(text) > 120:
             text = text[:120].rstrip()
         if not text or any(bad in text for bad in ("作为AI", "作为人工智能", "系统提示", "记忆里")):
-            text = self._proactive_fallback(kind, window)
+            text = ""
+        if privacy.blocked(text) or (manager and manager.suppressed(user_id, text)):
+            text = ""
         if manager and manager.epoch(user_id) != epoch:
             return {"message": "", "kind": kind, "emotion": self.get_emotion(user_id)}
-        if text:
-            source = "fallback" if text == self._proactive_fallback(kind, window) else None
-            self._commit_assistant_history(user_id, text, source=source)
+        if text and commit:
+            self._commit_assistant_history(user_id, text)
         return {"message": text, "kind": kind, "emotion": self.get_emotion(user_id)}
 
     # ===== 开场白 =====
@@ -1809,6 +1807,7 @@ class ChatEngine:
 
     def delete_memory(self, user_id: str, memory_id: str) -> dict:
         """删除指定记忆"""
+        self._touch(user_id)
         if self.memory_manager:
             result = self.memory_manager.delete_memory(user_id, memory_id)
             if result.get("status") == "ok":
@@ -1860,7 +1859,9 @@ class ChatEngine:
 
     def update_settings(self, user_id: str, patch: dict) -> dict:
         """局部更新用户界面设置。"""
-        return self.settings_store.update(user_id, patch)
+        with self.delivery_lock:
+            self._touch(user_id)
+            return self.settings_store.update(user_id, patch)
 
     # ===== 情绪接口 =====
 

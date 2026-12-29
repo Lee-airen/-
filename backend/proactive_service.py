@@ -2,10 +2,10 @@
 小星的主动消息 / 惦记（Proactive Messaging）。
 
 原则：克制、可关闭、不打扰。
-- 每天最多 1 条主动消息；安静时段（23:30–07:30）与不合适的时段不发；
+- 每天最多 1 条主动消息，仅 08:00 至 22:30 前允许；
 - 距最后一条对话至少 4 小时才会日常问候；距最后一条对话至少 1 小时才会跟进旧事；
 - 两种触发：
-  1) followup：长期记忆里的“约定 / 近期事件”记录满 12 小时、7 天内、最近对话没提过、且没跟进过 → 主动问一句后来怎么样；
+  1) followup：明确日期窗口结束后，仍有效、未关闭、未跟进的安排才可考虑；
   2) daily：每天按 user+日期确定性分到“早上窗口（08:30–10:30）”或“晚上窗口（20:00–22:00）”，到点主动发一条简短问候；
 - 由前端轮询 GET /api/proactive/{user_id} 触发：plan → 模型生成 → 作为 assistant 消息写入历史 → 返回给前端展示；
 - 状态保存在 data/proactive_state.json（last_sent_date / followed_up）。
@@ -52,6 +52,7 @@ class ProactiveService:
         os.makedirs(base_dir, exist_ok=True)
         self._path = os.path.join(base_dir, self.FILE_NAME)
         self._lock = threading.RLock()
+        self._inflight = set()
         self._users: dict = {}
         self._load()
 
@@ -81,7 +82,11 @@ class ProactiveService:
 
     def _user_state(self, user_id: str) -> dict:
         state = self._users.get(user_id)
-        return dict(state) if isinstance(state, dict) else {}
+        state = dict(state) if isinstance(state, dict) else {}
+        saved = self.engine.delivery_state(user_id)
+        if saved.get("last_sent_ts", 0) > state.get("last_sent_ts", 0):
+            return saved
+        return state
 
     # ---------- 规划 ----------
 
@@ -96,7 +101,7 @@ class ProactiveService:
         try:
             settings = self.engine.get_settings(user_id) or {}
         except Exception:
-            settings = {}
+            return False
         return bool(settings.get("proactive_enabled", True))
 
     def _last_message_ts(self, history) -> Optional[float]:
@@ -123,7 +128,14 @@ class ProactiveService:
         for item in memories:
             if not isinstance(item, dict) or item.get("slot") not in FOLLOWUP_SLOTS:
                 continue
-            if item.get("id") in followed:
+            event = item.get("event") or {}
+            window = event.get("window")
+            if (not window or event.get("status") != "open" or event.get("kind") == "waiting"
+                    or not window[1] <= now_ts < event["valid_until"]):
+                continue
+            revision = event["revision"]
+            marker = item.get("id") if not revision else f"{item['id']}:{revision}"
+            if marker in followed:
                 continue
             memory = str(item.get("memory") or "")
             value = memory.split("：", 1)[-1].strip() if "：" in memory else memory.strip()
@@ -168,6 +180,7 @@ class ProactiveService:
                 return {
                     "kind": "followup",
                     "fact_id": fact.get("id"),
+                    "revision": fact["event"]["revision"],
                     "memory": fact.get("memory") or "",
                 }
 
@@ -181,34 +194,62 @@ class ProactiveService:
     # ---------- 触发 ----------
 
     def poll(self, user_id: str, now: Optional[datetime] = None) -> dict:
-        """前端轮询入口：该发时生成一条主动消息并落盘历史，返回 {message, reason, emotion}。"""
-        plan = self.plan(user_id, now)
-        if not plan:
-            return {"message": None, "reason": None, "emotion": self.engine.get_emotion(user_id)}
-        result = self.engine.generate_proactive_message(
-            user_id,
-            plan["kind"],
-            detail=plan.get("memory", ""),
-            window=plan.get("window", ""),
-        )
-        message = str((result or {}).get("message") or "").strip()
-        if not message:
+        """Reserve per user. No locks are held across generation."""
+        def silent():
             return {"message": None, "reason": None, "emotion": self.engine.get_emotion(user_id)}
 
-        now_dt = self._resolve_now(now)
         with self._lock:
-            state = self._user_state(user_id)
-            state["last_sent_date"] = now_dt.date().isoformat()
-            state["last_sent_ts"] = now_dt.timestamp()
-            if plan["kind"] == "followup" and plan.get("fact_id"):
-                followed = list(state.get("followed_up") or [])
-                followed.append(plan["fact_id"])
-                state["followed_up"] = followed[-50:]
-            self._users[user_id] = state
-            self._save()
-
-        return {
-            "message": message,
-            "reason": plan["kind"],
-            "emotion": (result or {}).get("emotion") or self.engine.get_emotion(user_id),
-        }
+            if user_id in self._inflight:
+                return silent()
+            self._inflight.add(user_id)
+        try:
+            started = self._resolve_now(now)
+            token = self.engine.delivery_token(user_id)
+            plan = self.plan(user_id, started)
+            if not plan:
+                return silent()
+            day = started.date().isoformat()
+            try:
+                result = self.engine.generate_proactive_message(
+                    user_id, plan["kind"], detail=plan.get("memory", ""),
+                    window=plan.get("window", ""), now=started, commit=False,
+                )
+            except Exception as exc:
+                print(f"[WARN] 主动消息草稿失败: {type(exc).__name__}", flush=True)
+                return silent()
+            message = str((result or {}).get("message") or "").strip()
+            if not message:
+                return silent()
+            with self.engine.delivery_lock:
+                current = self._resolve_now(now)
+                if (current.date().isoformat() != day or self.engine.delivery_token(user_id) != token
+                        or self.plan(user_id, current) != plan):
+                    return silent()
+                stamp = current.timestamp()
+                mid = hashlib.sha256(f"proactive:{user_id}:{day}".encode()).hexdigest()[:24]
+                state = self._user_state(user_id)
+                state.update(message_id=mid, last_sent_date=day, last_sent_ts=stamp)
+                source = plan.get("fact_id")
+                if source:
+                    revision = plan["revision"]
+                    marker = source if not revision else f"{source}:{revision}"
+                    state["followed_up"] = (state.get("followed_up", []) + [marker])[-50:]
+                # The history row and delivery receipt share one atomic file replace.
+                try:
+                    if not self.engine._commit_assistant_history(
+                            user_id, message, source="proactive", delivery=state):
+                        return silent()
+                except OSError:
+                    return silent()
+                self._users[user_id] = state
+                try:
+                    if source:
+                        self.engine.memory_manager.mark_followed(user_id, source, revision, stamp)
+                    self._save()
+                except OSError:
+                    print("[WARN] 主动记录缓存写入失败，以历史回执为准", flush=True)
+                return {"message": message, "reason": plan["kind"], "message_id": mid,
+                        "emotion": result.get("emotion") or self.engine.get_emotion(user_id)}
+        finally:
+            with self._lock:
+                self._inflight.discard(user_id)

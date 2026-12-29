@@ -26,6 +26,7 @@ class HistoryStore:
         self._max_records = max_records
         self._lock = threading.RLock()
         self._users: dict[str, list[dict]] = {}
+        self._deliveries = {}
         self._load()
 
     # ---------- 内部 ----------
@@ -37,6 +38,7 @@ class HistoryStore:
             with open(self._path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             users = data.get("users", {})
+            self._deliveries = data.get("deliveries", {})
             if isinstance(users, dict):
                 self._users = {
                     uid: [m for m in items
@@ -53,7 +55,7 @@ class HistoryStore:
             self._users = {}
 
     def _save(self):
-        payload = {"version": 1, "users": self._users}
+        payload = {"version": 1, "users": self._users, "deliveries": self._deliveries}
         tmp = self._path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False)
@@ -68,7 +70,11 @@ class HistoryStore:
         with self._lock:
             return [dict(m) for m in self._users.get(user_id, [])]
 
-    def append(self, user_id: str, role: str, content: str, source: str = None):
+    def delivery(self, user_id):
+        with self._lock:
+            return dict(self._deliveries.get(user_id, {}))
+
+    def append(self, user_id: str, role: str, content: str, source: str = None, *, delivery=None):
         """追加一条消息并落盘；超过上限只淘汰最旧的。返回这条消息的 ts。
 
         source 可选：如 "fallback" 表示系统兜底模板句（仍保留在历史里供界面/接续使用，
@@ -83,10 +89,23 @@ class HistoryStore:
             message = {"role": role, "content": content, "ts": ts}
             if source:
                 message["source"] = source
+            if delivery:
+                previous = self.delivery(user_id)
+                if previous.get("last_sent_date", "") >= delivery["last_sent_date"]:
+                    return None
+                message["message_id"] = delivery["message_id"]
+                self._deliveries[user_id] = delivery
+                original = list(items)
             items.append(message)
             if len(items) > self._max_records:
                 del items[:len(items) - self._max_records]
-            self._save()
+            try:
+                self._save()
+            except OSError:
+                if delivery:
+                    self._deliveries[user_id] = previous
+                    self._users[user_id] = original
+                raise
             return ts
 
     def clear(self, user_id: str):
