@@ -13,6 +13,8 @@ from .p2_eval import ROOT, fixtures, digest, Clock, USER, isolated_clock, DECOYS
 
 
 def read(tag, suite):
+    if suite not in ("write","story","query","sealed") or not tag.replace("-", "").replace("_", "").isalnum():
+        raise ValueError("Invalid suite or tag")
     path = ROOT/tag/suite
     meta = json.loads((path/"manifest.json").read_text())
     if meta["items"] != digest(fixtures(suite)):
@@ -35,6 +37,30 @@ def ranks(rows):
         places = [r["rank"] for r in subset if r["rank"]]
         print(category, [sum(i <= k for i in places) for k in (1,3,8)],
               round(sum(1/i for i in places)/len(subset),3))
+
+
+def verify_retention(rows):
+    """Replay the captured validated model outputs through a real save, clock move and reload."""
+    from memory_manager import MemoryManager
+    clock = Clock()
+    expected = {}
+    with isolated_clock(clock), TemporaryDirectory() as folder:
+        db = MemoryManager(folder,False)
+        for r in rows:
+            if not r["hit"] or r["slot"] in {"recent_event","agreement"}:
+                continue
+            uid = str(r["index"])
+            db.store_facts(uid,[dict(role="user",content=r["message"])])
+            db.store_llm_facts(uid,r["extracted"],raw=r["message"])
+            before = db.get_all_memories(uid)
+            if [(f["slot"],f["value"]) for f in before] != [(f["slot"],f["value"]) for f in r["facts"]]:
+                raise ValueError("Replayed outcome changed at "+uid)
+            expected[uid] = [(f["id"],f["slot"],f["value"]) for f in before]
+        clock.at += timedelta(days=90)
+        db = MemoryManager(folder,False)
+        lost = [uid for uid, pairs in expected.items() if pairs !=
+                [(f["id"],f["slot"],f["value"]) for f in db.get_all_memories(uid)]]
+        print("90 days",len(expected),"lost",lost)
 
 
 def compare():
@@ -70,6 +96,7 @@ def report(tag, suite):
           latency([c["ms"] for c in calls if "ms" in c]),"retried",sum(bool(t.get("retried")) for t in turns),
           "missing usage",sum(not c.get("usage") for c in calls))
     if suite=="write":
+        print("private outside blocker",[r["index"] for r in rows if r["slot"]=="private" and not r["blocked"]])
         hits = Counter(r["message"] for r in rows if r["hit"])
         print("hits per positive", Counter(hits[text] for _,label,text,n in fixtures("write") if label and n==1))
         print("missed",sorted({r["index"]//3 for r in rows if r["label"] and not r["hit"]}))
@@ -84,7 +111,9 @@ if __name__=="__main__":
     parser.add_argument("tag")
     parser.add_argument("suites",nargs="*")
     args=parser.parse_args()
-    if args.tag=="compare":
+    if args.tag=="retention-check":
+        verify_retention(read(args.suites[0],"write"))
+    elif args.tag=="compare":
         compare()
     else:
         for suite in args.suites:

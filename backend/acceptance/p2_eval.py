@@ -3,10 +3,13 @@ import argparse
 import hashlib
 import json
 import os
+import sys
 import time
 import tempfile
+from threading import Timer
 from collections import Counter
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
 from contextlib import ExitStack, redirect_stdout
 from datetime import timedelta
 from io import StringIO
@@ -162,6 +165,7 @@ def summarize(suite, rows):
             stats["stored"] += len(r["facts"])
             stats["negative_writes"] += not r["label"] and bool(r["facts"])
             stats["private_errors"] += r["slot"] == "private" and bool(r["calls"] or r["facts"] or r["gate"])
+            stats["private_unblocked"] += r["slot"] == "private" and not r["blocked"]
         elif suite == "query":
             mode = r["mode"]
             stats[mode+"_n"] += 1
@@ -176,7 +180,23 @@ def summarize(suite, rows):
     return dict(stats)
 
 
-def run(suite, tag, live=False, workers=1, resume=False):
+def guarded_worker(job):
+    """Run only in a disposable pool process. API keepalives can defeat socket read timeouts."""
+    if not job[-1]:
+        return worker(job)
+    def deadline():
+        print("Synthetic request deadline",job[0],job[1],flush=True,file=sys.stderr)
+        os._exit(124)
+    timer = Timer(120 if job[0] in ("story","sealed") else 45,deadline)
+    timer.daemon = True
+    timer.start()
+    try:
+        return worker(job)
+    finally:
+        timer.cancel()
+
+
+def run(suite, tag, live=False, workers=1, resume=False, limit=None):
     if not tag.replace("-", "").replace("_", "").isalnum():
         raise ValueError("Invalid run tag")
     if live and not load_api_key():
@@ -196,19 +216,41 @@ def run(suite, tag, live=False, workers=1, resume=False):
         path.write_text(json.dumps(dict(meta,version=git_commit()),indent=2),encoding="utf8")
     files = [dest/f"{i:03}.json" for i in range(len(items))]
     jobs = [(suite,i,item,live) for i,item in enumerate(items) if not files[i].exists()]
+    if limit is not None:
+        jobs = jobs[:limit]
     with ProcessPoolExecutor(workers) as pool:
-        for n,row in enumerate(pool.map(worker,jobs),1):
-            path = files[row["index"]]
-            tmp = path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(row,ensure_ascii=False,indent=2),encoding="utf8")
-            tmp.replace(path)
-            if n%20==0 or n==len(jobs):
-                print(suite,n,len(jobs),flush=True)
+        n = 0
+        for offset in range(0,len(jobs),workers*2):
+            futures = [pool.submit(guarded_worker,j) for j in jobs[offset:offset+workers*2]]
+            failed = False
+            for future in as_completed(futures):
+                try:
+                    row = future.result()
+                except BrokenProcessPool:
+                    unfinished = [i for _,i,_,_ in jobs[offset:offset+workers*2] if not files[i].exists()]
+                    (dest/f"{time.time_ns()}.failure").write_text(json.dumps(
+                        dict(reason="worker stopped", incomplete=unfinished)),encoding="utf8")
+                    raise SystemExit("Worker stopped. Retry missing cases with --resume") from None
+                n += 1
+                path = files[row["index"]]
+                if live and summarize(suite,[row])["errors"]:
+                    failed = True
+                    path = path.with_suffix(f".{time.time_ns()}.failure")
+                tmp = Path(str(path)+".tmp")
+                tmp.write_text(json.dumps(row,ensure_ascii=False,indent=2),encoding="utf8")
+                tmp.replace(path)
+                if n%20==0 or n==len(jobs):
+                    print(suite,n,len(jobs),flush=True)
+            if failed:
+                raise SystemExit("Invalid API samples archived. Retry missing cases with --resume")
+    if not all(f.exists() for f in files):
+        print("Partial run, use --resume")
+        return
     rows = [json.loads(f.read_text(encoding="utf8")) for f in files]
     summary = summarize(suite,rows)
     print(summary)
     (dest/"summary.json").write_text(json.dumps(summary,indent=2),encoding="utf8")
-    if summary.get("errors") or summary.get("private_errors"):
+    if summary.get("errors") or summary.get("private_errors") or summary.get("private_unblocked"):
         raise SystemExit("Review invalid samples before comparing")
 
 
@@ -219,4 +261,5 @@ if __name__=="__main__":
     parser.add_argument("--live",action="store_true")
     parser.add_argument("--workers",type=int,choices=range(1,9),default=2)
     parser.add_argument("--resume",action="store_true")
+    parser.add_argument("--limit",type=int)
     run(**vars(parser.parse_args()))

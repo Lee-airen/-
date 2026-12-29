@@ -562,7 +562,9 @@ def find_response_violations(
     greeting = (not low_energy and not farewell) and is_greeting_message(user_message)
     violations = []
     if (separated and "刚才" not in user_message and
-            re.search(r"比刚才|刚才|刚刚|刚(?:跟我|和我|说过|告诉我|聊过|提过|记下|跟你记)", text)):
+            re.search(r"刚才|刚刚|刚(?:跟我|和我|说的|说过|告诉我|聊过|提过|记下|跟你记)", text)):
+        violations.append("fact_overreach")
+    if re.search(r"模型(?:推断|猜的|抽取)|标着.{0,3}待确认|记忆槽位", text):
         violations.append("fact_overreach")
 
     # 1) 事实边界：无论什么状态都检查；问句不算断言，已在历史/档案/摘要/用户话中出现过的词不算新编。

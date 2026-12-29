@@ -19,6 +19,7 @@ from persona import (
     USER_CANONICAL_HOMETOWN,
 )
 from persona_state_store import PersonaStateStore
+from memory_intent import question_slots
 from relationship_state_store import RelationshipStateStore
 from relationship_events import (
     classify_relationship_event,
@@ -938,8 +939,11 @@ class ChatEngine:
             relationship_status=relationship_update["status"], emotion=emotion_meta,
         )
         recall_hint, handoff_hint = context["recall_hint"], context["handoff_hint"]
+        requested = question_slots(user_message)
+        structured = [r for r in context["selected"] if r["source_type"] == "structured"]
+        only_clues = any(r["slot"] in requested and r["usage"] == "confirm" for r in structured)
         profile_card = self._build_user_profile_card(user_id, [
-            row["line"] for row in context["selected"] if row["source_type"] == "structured"
+            row["line"].replace("模型推断，待确认", "不太确定") for row in structured
         ])
         if context["selected"]:
             profile_card += (
@@ -1058,11 +1062,6 @@ class ChatEngine:
                 f"上一条用户消息来自 {previous_time:%Y-%m-%d %H:%M}，已隔了一段时间。"
                 "旧对话里的相对日期和心情只属于当时。引用时说上次或直接说事情，不用刚才、刚说过、今天来指代。"
             )})
-        if not intent.quiet and re.search(r"记得|记不记得|来着|说过|提过|我.{0,14}(?:什么|哪|啥|谁|怎么|多少|几点|几个|干嘛)", user_message):
-            messages.append({"role": "system", "content": (
-                "回答关于知夏的问题，先说有依据的答案，沿用他自己的具体说法。只知道偏好时，不肯定他的习惯、动机或效果。"
-                "不补写当时的反应、共同经历或提醒他记忆操作。缺依据就直说不清楚，指代不明先问他指哪件事。"
-            )})
         response_policy = build_turn_response_policy(
             user_message,
             intent=intent,
@@ -1078,6 +1077,20 @@ class ChatEngine:
         )
         if response_policy:
             messages.append({"role": "system", "content": response_policy})
+        if not intent.quiet and (requested or re.search(
+                r"记得|记不记得|来着|说过|提过|我.{0,14}(?:什么|哪|啥|谁|怎么|多少|几点|几个|干嘛)", user_message)):
+            guidance = (
+                "知夏在问他自己的事。先用知夏资料里的具体词回答，别拿小星的经历作答。"
+                "没有依据就说不清楚，指代不明先澄清。不补写共同往事、当时的心情或记忆操作。"
+            )
+            if only_clues:
+                guidance += (
+                    "相关线索不确定。就用线索里的具体内容向他简短求证，像『我猜是……，对吗？』。"
+                    "别说他曾经告诉过你，不照读标记，也不把偏好说成习惯或把计划说成结果。"
+                )
+            elif separated:
+                guidance += "直接说内容即可，别加『你刚说的』等时间描述。"
+            messages.append({"role":"system","content":guidance})
 
         # 加入当前用户消息
         messages.append({"role": "user", "content": user_message})

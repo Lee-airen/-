@@ -65,6 +65,15 @@ class Continuity(unittest.TestCase):
 
     def test_stale_attribution(self):
         self.assertIn("fact_overreach",find_response_violations("你刚跟我说过。","我喜欢什么？",separated=True))
+        self.assertIn("fact_overreach",find_response_violations("这是你自己刚说的。","我现在喜欢什么？",separated=True))
+
+    def test_unconfirmed_cue_is_not_a_user_quote(self):
+        self.db.store_llm_facts(USER,[dict(slot="job",value="钟表师")])
+        messages = self.engine._build_messages(USER,"我做哪一行？")
+        self.assertIn("钟表师",str(messages))
+        self.assertNotIn("模型推断，待确认",str(messages))
+        self.assertIn("求证",messages[-2]["content"])
+        self.assertIn("fact_overreach",find_response_violations("标着待确认。","我做哪一行？"))
 
     def test_relationship_is_independent_of_remembered_story(self):
         for state in ("friends","secret_crush","dating"):
