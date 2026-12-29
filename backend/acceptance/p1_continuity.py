@@ -76,6 +76,7 @@ def snapshot(engine):
     manager = engine.memory_manager
     plan = ProactiveService(engine, data_dir=engine._data_dir).plan(USER)
     return dict(relationship=engine.relationship_state.get_status(USER),
+                events=[(e["kind"], e["status"]) for e in manager.list_events(USER)],
                 emotion=engine.get_emotion(USER), history=len(engine._get_history(USER)),
                 memories=[r["memory"] for r in manager.get_all_memories(USER)],
                 proactive=plan and plan["kind"])
@@ -169,7 +170,7 @@ def turn(engine, clock, text, stream):
 
 
 def trajectory(job):
-    name, live = job
+    name, live, *scripts = job
     status, repeat = name.split("-")
     clock = Clock()
     with tempfile.TemporaryDirectory(prefix="p1-") as directory, patch.dict(os.environ, {
@@ -199,7 +200,7 @@ def trajectory(job):
             if rows[0]["before"] != rows[1]["before"]:
                 raise RuntimeError("Branch state mismatch")
         else:
-            for index, (minute, text) in enumerate(SCRIPT):
+            for index, (minute, text) in enumerate(scripts[0] if scripts else SCRIPT):
                 clock.at = START + timedelta(minutes=minute)
                 if index == 5:
                     engine = build(root)
@@ -209,16 +210,25 @@ def trajectory(job):
         return dict(name=name, turns=rows)
 
 
-def run(folder, live=False, workers=1):
+def run(folder, live=False, workers=1, holdout=False):
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=False)
     names = [f"{s}-{i}" for s in STATES for i in range(1, 4)] + [s+"-pair" for s in BRANCHES]
+    if holdout:
+        raw = (ACCEPTANCE_DIR/"p1"/"holdout-v1.json").read_bytes()
+        if hashlib.sha256(raw).hexdigest() != "2b20d7c0dfbb07f284123d1002abc9bdb1d470ca587809cf3cfdefd110816555":
+            raise ValueError("Holdout file changed")
+        scripts = json.loads(raw)
+        names = [f"{s}-{i}" for i, s in enumerate(STATES, 1)]
     digest = hashlib.sha256()
     for p in sorted(BACKEND_DIR.glob("*.py")) + [Path(__file__)]:
         digest.update(p.read_bytes())
     meta = dict(version=git_commit(), live=live, fingerprint=digest.hexdigest(), names=names)
     (folder/"manifest.json").write_text(json.dumps(meta, indent=2), encoding="utf8")
     jobs = [(name, live) for name in names]
+    if holdout:
+        jobs = [(name, live, [(minute, script[i]) for i, (minute, _) in enumerate(SCRIPT)])
+                for name, script in zip(names, scripts)]
     with ExitStack() as stack:
         mapper = stack.enter_context(ProcessPoolExecutor(workers)).map if workers > 1 else map
         for result in mapper(trajectory, jobs):
@@ -230,9 +240,10 @@ def run(folder, live=False, workers=1):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--live", action="store_true")
+    parser.add_argument("--holdout", action="store_true")
     parser.add_argument("--workers", type=int, choices=range(1, 5), default=1)
     parser.add_argument("--tag", required=True)
     args = parser.parse_args()
     if not args.tag.replace("-", "").replace("_", "").isalnum():
         parser.error("Invalid tag")
-    run(ACCEPTANCE_DIR/"p1"/args.tag, args.live, args.workers)
+    run(ACCEPTANCE_DIR/"p1"/args.tag, args.live, args.workers, args.holdout)

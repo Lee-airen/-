@@ -34,6 +34,13 @@ PROMPT_SOURCE_FILES = (
     "session_handoff.py",
     "proactive_recall.py",
     "chat_engine.py",
+    "memory_manager.py",
+    "memory_context.py",
+    "memory_privacy.py",
+    "emotion_manager.py",
+    "event_store.py",
+    "fact_extractor.py",
+    "proactive_service.py",
 )
 
 # 初版门槛：硬性要求必须为 0；人工评分均值跑完基线后再校准
