@@ -4,6 +4,7 @@ import re
 from datetime import datetime, timezone, timedelta
 
 import memory_privacy as privacy
+from memory_intent import question_slots
 from response_policy import decide_turn
 
 _ZONE = timezone(timedelta(hours=8))
@@ -77,7 +78,8 @@ def build_memory_context(user_message, now, history=(), structured_facts=(), sum
     recent = "\n".join(str(r.get("content", "")) for r in rows[-10:])
     intent = intent or decide_turn(query, rows)
     quiet = intent.quiet
-    intents = {key for key, regex in _INTENTS.items() if re.search(regex, query)}
+    requested = question_slots(query)
+    intents = requested or {key for key, regex in _INTENTS.items() if re.search(regex, query)}
     query_grams = _grams(query)
     blocked_ids = {str(v) for v in deleted_ids} if isinstance(deleted_ids, (set, list, tuple)) else set()
     raw = []
@@ -138,7 +140,7 @@ def build_memory_context(user_message, now, history=(), structured_facts=(), sum
             reject(uid, "sensitive")
         elif confidence not in ("high", "medium"):
             reject(uid, "confidence")
-        elif kind != "handoff" and value in recent and not _EXPLICIT.search(query):
+        elif kind != "handoff" and value in recent and not requested and not _EXPLICIT.search(query):
             reject(uid, "recent")
         elif (kind == "structured" and intents and slot not in intents
               and not query_grams.intersection(_grams(value))):
@@ -170,7 +172,8 @@ def build_memory_context(user_message, now, history=(), structured_facts=(), sum
             reject(item["id"], "conflict")
     selected, lines, hints = [], [], {}
     used = 0
-    ranked = sorted(winners.values(), key=lambda f: (f["priority"], f["score"], f["ts"]), reverse=True)
+    ranked = sorted(winners.values(), key=lambda f: (f["slot"] in requested, f["priority"],
+                                                     f["score"], f["ts"]), reverse=True)
     for item in ranked:
         kind = item["source_type"]
         line = _line(item)

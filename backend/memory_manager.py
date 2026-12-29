@@ -15,6 +15,7 @@
 
 import json
 import memory_privacy as privacy
+from memory_intent import question_slots
 from event_store import EventStore, CLOSED, action, date_window, transition
 import os
 import re
@@ -1130,12 +1131,15 @@ class MemoryManager:
             facts = self._visible_facts(user_id)
 
         qb = _bigrams(query)
+        requested = question_slots(query)
         scored = []
         for fact in facts:
             # raw 是整条原始消息，只保留作溯源，不参与主检索；
             # 否则同一句中的名字/城市/兴趣会互相污染召回。
             text = f"{SLOT_LABELS.get(fact['slot'], '')}{fact['value']}"
             score = len(qb & _bigrams(text))
+            if fact["slot"] in requested:
+                score += 5
             if any(hint in (query or "") for hint in _SLOT_QUERY_HINTS.get(fact["slot"], [])):
                 score += 3
             if fact["value"] and fact["value"] in (query or ""):
