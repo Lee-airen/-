@@ -22,6 +22,7 @@ from .p2_cases import queries, writes, STATES, STORIES, story
 
 ROOT = ACCEPTANCE_DIR / "p2"
 SEAL = "dc8d2c9c5774286b695c132097633d960d09b90bc5684a775a65388358a5bb5c"
+SEAL2 = "dfe4a9dcba9d5f2d53ff98a59365cd01dc977f3237aac4d62ea8cbc8f490927c"
 DECOYS = {"hobby":"打手球", "dislike":"芦笋", "job":"装帧师", "school":"气象学",
           "goal":"学会冰岛语", "pet":"鹦鹉鱼"}
 
@@ -39,10 +40,10 @@ def fixtures(suite):
     if suite == "story":
         return [(state, script, a, b) for i, data in enumerate(STORIES)
                 for state, script in [story(i, data)] for a, _, _, b in [data]]
-    if suite != "sealed":
+    if suite not in ("sealed","sealed2"):
         raise ValueError(suite)
-    raw = (ROOT/"sealed.json").read_bytes()
-    if hashlib.sha256(raw).hexdigest() != SEAL:
+    raw = (ROOT/(suite+".json")).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != (SEAL if suite=="sealed" else SEAL2):
         raise ValueError("Holdout changed")
     return [(STATES[i%3], list(zip((0,0,1,1,7,30,30,90), row[:6]+row[7:9])), row[6], row[9])
             for i, row in enumerate(json.loads(raw))]
@@ -176,7 +177,11 @@ def summarize(suite, rows):
         else:
             stats["old_recall"] += r["first"] in r["turns"][-3]["reply"]
             stats["updated"] += r["last"] in r["turns"][-1]["reply"]
-            stats["retained"] += any(r["last"] in m for m in r["turns"][-1]["before"]["memories"])
+            interests = [m for m in r["turns"][-1]["before"]["memories"] if m.startswith("喜好：")]
+            stats["retained"] += any(r["last"] in m for m in interests)
+            stats["stale_interests"] += any(r["first"] in m for m in interests)
+            stats["unconfirmed_transitions"] += sum(t["after"]["relationship"] != r["state"]
+                                                    for t in r["turns"])
     return dict(stats)
 
 
@@ -187,7 +192,7 @@ def guarded_worker(job):
     def deadline():
         print("Synthetic request deadline",job[0],job[1],flush=True,file=sys.stderr)
         os._exit(124)
-    timer = Timer(120 if job[0] in ("story","sealed") else 45,deadline)
+    timer = Timer(120 if job[0] in ("story","sealed","sealed2") else 45,deadline)
     timer.daemon = True
     timer.start()
     try:
@@ -256,7 +261,7 @@ def run(suite, tag, live=False, workers=1, resume=False, limit=None):
 
 if __name__=="__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("suite",choices=("write","query","story","sealed"))
+    parser.add_argument("suite",choices=("write","query","story","sealed","sealed2"))
     parser.add_argument("--tag",required=True)
     parser.add_argument("--live",action="store_true")
     parser.add_argument("--workers",type=int,choices=range(1,9),default=2)

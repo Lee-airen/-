@@ -84,7 +84,7 @@ _PATTERNS = [
     ("location", re.compile(r"我在\s*([^\s，,。.！!？?；;]{1,10}?)(?:工作|上班|读书|上学|念书|生活)")),
     ("job", re.compile(r"我(?:的工作是|从事|是做|做)\s*([^\s，,。.！!？?；;]{1,16})")),
     ("dislike", re.compile(r"我(?:不喜欢|讨厌|受不了)\s*([^\s，,。.！!？?；;]{1,20})")),
-    ("hobby", re.compile(r"我(?:喜欢|热爱|超爱|迷上了?|爱上了?|爱)\s*([^\s，,。.！!？?；;]{1,20})")),
+    ("hobby", re.compile(r"我更?(?:喜欢|热爱|超爱|迷上了?|爱上了?|爱)\s*([^\s，,。.！!？?；;]{1,20})")),
     ("pet", re.compile(r"我(?:养了\s*(?:一只|只)?|有(?:一只|只))\s*([^\s，,。.！!？?；;]{1,12})")),
 ]
 
@@ -450,6 +450,7 @@ def _extract_facts(message: str) -> list[tuple[str, str]]:
             # “小明喜欢跑步，也喜欢游泳”误记到用户头上。
             if not subject_is_user:
                 continue
+            clause = re.sub(r"^(?:改为|改成|换成|转而)(?=(?:更)?(?:喜欢|爱))", "", clause)
             candidate = _normalize_user_clause("我" + clause)
             matched, matches = _match_clause(candidate, has_future=has_future)
             if not matched:
@@ -465,6 +466,40 @@ def _extract_facts(message: str) -> list[tuple[str, str]]:
         found.extend(matches)
 
     return found
+
+
+_ACTIVITY_VERB = r"(?:练习|练|制作|做|打|玩|画|唱|写|拍|弹|跳|吹|种|养|踢|拉|拼|织|学|骑|跑|游|读|看|捡|冲|收集|收藏)"
+_STOP = re.compile(rf"^(?:我)?(?:现在|目前|已经|以后)?(?:我)?不(再)?({_ACTIVITY_VERB})(.{{2,14}}?)了?$")
+_TOPIC_STOP = re.compile(rf"^(.{{2,12}}?)(?:我)?(?:已经|现在|以后)?不(再)?({_ACTIVITY_VERB})了$")
+
+
+def retired_activities(message, pairs):
+    """A changed activity is not evidence of dislike. Require a lasting change."""
+    if not message or privacy.blocked(message) or re.search(
+            r"[?？]|暂时|今天|这次|先不|最近|可能|如果|假如|假设|开玩笑|台词|别人|朋友|同事|室友|[他她你]", message):
+        return []
+    replacing = any(slot == "hobby" for slot, _ in pairs)
+    stopped = [value for slot, value in pairs if slot == "dislike"]
+    for clause in _CLAUSE_SPLIT_RE.split(message):
+        direct = _STOP.fullmatch(clause.strip())
+        inverted = _TOPIC_STOP.fullmatch(clause.strip())
+        if direct and (replacing or direct[1] and "我" in clause):
+            stopped.append(direct[2] + direct[3])
+        elif inverted and (replacing or inverted[2] and "我" in clause):
+            stopped.append(inverted[3] + inverted[1])
+    return stopped
+
+
+def activity_match(activity, value):
+    if value == activity:
+        return True
+    # Match the full verb and object, never just a shared noun or partial word.
+    if value.endswith(activity) and re.match(_ACTIVITY_VERB + r".{2,}$", activity):
+        prefix = value[:-len(activity)]
+        return bool(re.fullmatch(
+            r"(?:每.{1,5}|平时|周末|假日|休息日|闲时|常常|经常)?(?:都|会|常|坚持)?"
+            r"(?:(?:去|在|到|用).{0,6}|(?:练习|制作|调制|做).{0,2})?", prefix))
+    return False
 
 
 def grounded_goal(message, proposed):
@@ -1031,7 +1066,18 @@ class MemoryManager:
                     facts = list(self._users[user_id])
                     continue
                 stamp = time.time()
-                for slot, value in _extract_facts(content):
+                pairs = _extract_facts(content)
+                for activity in retired_activities(content, pairs):
+                    matches = [f for f in facts if f["slot"] == "hobby"
+                               and activity_match(activity, f["value"])]
+                    if len(matches) == 1 and ("dislike", matches[0]["value"]) not in pairs:
+                        old = matches[0]
+                        facts.remove(old)
+                        self._epochs[user_id] = self.epoch(user_id) + 1
+                        self._archive.setdefault(user_id, []).append(
+                            dict(old, status="retired", replaced_at=stamp))
+                        changed = True
+                for slot, value in pairs:
                     if not self._allowed(user_id, slot, value, content):
                         continue
                     count, did_change = self._apply_fact(
@@ -1062,12 +1108,17 @@ class MemoryManager:
             if epoch is not None and epoch != self.epoch(user_id):
                 return {"status": "suppressed", "memories_added": 0}
             current = self._prune_expired(self._users.setdefault(user_id, []))
+            pairs = _extract_facts(raw) if raw else []
+            stopped = retired_activities(raw, pairs)
             for item in facts or []:
                 if not isinstance(item, dict) or item.get("confidence", "high") != "high":
                     continue
                 slot = str(item.get("slot") or "").strip()
                 value = _clean_value(item.get("value"))
                 if slot not in SLOT_LABELS or slot == "year" or not value:
+                    continue
+                if (slot in _SLOT_OPPOSITES and (slot, value) not in pairs
+                        and any(activity_match(a, value) for a in stopped)):
                     continue
                 if slot in EXPIRING_SLOTS and self.events_enabled and (
                         item.get("confidence", "high") != "high" or action(raw or value) or action(value)):

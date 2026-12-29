@@ -13,7 +13,7 @@ from .p2_eval import ROOT, fixtures, digest, Clock, USER, isolated_clock, DECOYS
 
 
 def read(tag, suite):
-    if suite not in ("write","story","query","sealed") or not tag.replace("-", "").replace("_", "").isalnum():
+    if suite not in ("write","story","query","sealed","sealed2") or not tag.replace("-", "").replace("_", "").isalnum():
         raise ValueError("Invalid suite or tag")
     path = ROOT/tag/suite
     meta = json.loads((path/"manifest.json").read_text())
