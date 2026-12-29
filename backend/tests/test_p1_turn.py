@@ -57,6 +57,15 @@ class TurnTests(unittest.TestCase):
                             ("刚才终于吹顺了！", "报喜"), ("你也这么想吧？", "自己的判断")]:
             self.assertIn(signal, build_turn_response_policy(msg))
 
+    def test_old_session_is_not_just_now(self):
+        self.engine.histories[USER] = self.history
+        messages = self.engine._build_messages(USER, "我回来了")
+        self.assertIn("已隔了一段时间", "".join(m["content"] for m in messages))
+        self.assertIn("fact_overreach", self.engine._reply_quality_violations(
+            USER, "我回来了", "比刚才好多了。"))
+        self.assertNotIn("fact_overreach", find_response_violations(
+            "你刚才说的那段不错。", "刚才排练了", separated=True))
+
     def test_declined_suggestion_is_not_request(self):
         self.assertNotIn("具体建议", build_turn_response_policy("先不用帮我想办法，我只是想说说。"))
         self.assertNotEqual("share", decide_turn("终于还是失败了").mode)

@@ -64,6 +64,9 @@ class EventTests(unittest.TestCase):
         self.assertIsNone(new["followed_at"])
         self.assertEqual(new["window"][0], START.replace(hour=0).timestamp()+7*86400)
         self.assertNotIn("明天", new["content"])
+        self.assertTrue(self.db.suppressed("u", "我要明天排练", at=self.clock.time()-1))
+        self.assertFalse(self.db.suppressed("u", "我要明天排练"))
+        self.assertEqual(len(self.db.get_all_memories("u")), 1)
         self.assertEqual(self.db.forget("u", "不要记住排练"), 1)
         self.assertFalse(MemoryManager(self.root, False).list_events("u"))
 
@@ -104,3 +107,9 @@ class EventTests(unittest.TestCase):
     def test_no_unreliable_deadline(self):
         for text in ["明年春天", "晚点面试", "2月31日", "明天或后天"]:
             self.assertIsNone(date_window(text, self.clock.time()))
+
+    def test_wrong_date_and_conditional_never_close_an_event(self):
+        self.add("明天面试")
+        for text in ("后天面试取消了", "等面试结束了再告诉你", "我的朋友的面试通过了"):
+            self.assertFalse(self.db.update_events("u", text))
+        self.assertTrue(self.db.update_events("u","面试通过了"))

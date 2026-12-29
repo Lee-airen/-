@@ -682,7 +682,18 @@ class MemoryManager:
         with self._lock:
             # Invalidate an outstanding extraction even if its source has not landed yet.
             self._epochs[uid] = self.epoch(uid) + 1
-            if self.events.update(uid, self._visible_facts(uid), text, time.time()):
+            visible = self._visible_facts(uid)
+            previous = {f["id"]: dict(f) for f in visible if f["slot"] in EXPIRING_SLOTS}
+            if self.events.update(uid, visible, text, time.time()):
+                # A reschedule replaces the old claim. Keep only its deletion fingerprint.
+                for fact in visible:
+                    old = previous.get(fact["id"])
+                    if old and fact["value"] != old["value"]:
+                        old["id"] = uuid.uuid4().hex[:12]
+                        self._mark(uid, old)
+                        mark = self._deleted[uid][-1]
+                        if mark["memory_id"] == old["id"]:
+                            mark.update(reason="rescheduled", authorized_at=time.time())
                 self._save()
                 return True
             return False

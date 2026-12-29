@@ -1042,6 +1042,16 @@ class ChatEngine:
         greeting_mismatch = bool(greeting_prefix) and self._greeting_time_mismatch(user_message, now_sh)
 
         # 把逐轮表达策略放在最靠近当前用户消息的位置，优先级高于前文的背景描述。
+        previous_ts = next((m["ts"] for m in reversed(history)
+                            if m.get("role") == "user" and isinstance(m.get("ts"), (int, float))), None)
+        separated = previous_ts is not None and now.timestamp() - previous_ts > 7200
+        if separated:
+            previous_time = datetime.fromtimestamp(previous_ts, SHANGHAI_TZ)
+            messages.append({"role": "system", "content": (
+                f"上一条用户消息来自 {previous_time:%Y-%m-%d %H:%M}，已隔了一段时间。"
+                "不用“刚才”指代旧对话。以前说的今天、明天和当时的感受只属于当时。"
+                "他问记得什么时只答有依据的部分，不补充你猜测的心情变化。"
+            )})
         response_policy = build_turn_response_policy(
             user_message,
             intent=intent,
@@ -1062,6 +1072,7 @@ class ChatEngine:
         messages.append({"role": "user", "content": user_message})
         grounding_parts = [system_prompt, *context["grounding_lines"]]
         self._turn_meta[user_id] = {
+            "separated": separated,
             "intent": intent.mode or intent.exit,
             "relationship_status": relationship_update["status"],
             "transition_changed": relationship_update["changed"],
@@ -1108,6 +1119,7 @@ class ChatEngine:
         return find_response_violations(
             reply,
             user_message,
+            separated=bool(meta.get("separated")),
             relationship_status=meta.get("relationship_status", self.relationship_state.get_status(user_id)),
             history=self._memory_history(user_id),
             transition_changed=bool(meta.get("transition_changed", False)),

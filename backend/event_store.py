@@ -9,8 +9,8 @@ ZONE = ZoneInfo("Asia/Shanghai")
 CLOSED = {"done", "cancelled", "expired"}
 _CHANGE = re.compile(r"改到|改成|改在|推迟到?|延期到?|提前到|挪到|改期|更正")
 _CANCEL = re.compile(r"取消了?|不去了|不办了|不用去了|作废了|不参加了")
-_DONE = re.compile(r"结束了|完成了|考完了?|演完了?|比完了|面试完了?|答辩完了?|已经通过|已结束|已完成|拿到结果|结果出来了")
-_UNCERTAIN = re.compile(r"[?？吗]|如果|要是|可能|也许|计划取消|打算取消|别提|不要提|不想聊|还没|没(?:有)?(?:取消|结束|完成|改|考完)|并未|不是|听说|(?:朋友|同事|同学|室友|他|她)的")
+_DONE = re.compile(r"结束了|完成了|考完了|演完了|比完了|面试完了|答辩完了|已经通过|通过了|已结束|已完成|拿到结果|结果出来了")
+_UNCERTAIN = re.compile(r"[?？吗]|如果|要是|可能|也许|等.+(?:再|就)|计划取消|打算取消|别提|不要提|不想聊|还没|没(?:有)?(?:取消|结束|完成|改|考完)|并未|不是|听说|(?:朋友|同事|同学|室友|他|她)的")
 _PROMISE = re.compile(r"告诉你|跟你说|给你看|和你说|通知你|再联系你")
 _GENERIC = {"参加", "准备", "明天", "今天", "昨天", "后天", "晚上", "上午", "下午", "一起", "下周", "这周", "计划", "已经", "到时", "时候", "要去", "还有", "我们"}
 
@@ -92,8 +92,7 @@ def match_source(facts, text, now):
     target = date_window(old, now)
     if target:
         dated = [f for f in matches if date_window(f["value"], f["ts"]) == target]
-        if dated or len(matches) > 1:
-            matches = dated
+        matches = dated
     return matches[0] if len(matches) == 1 else None
 
 

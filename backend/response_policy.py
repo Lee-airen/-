@@ -543,6 +543,7 @@ def find_response_violations(
     grounding_text: str = "",
     handoff_hint: str = "",
     greeting_prefix: Optional[str] = None,
+    separated: bool = False,
 ) -> list[str]:
     """
     高置信检查生成草稿是否明显违反本轮硬约束。
@@ -558,6 +559,9 @@ def find_response_violations(
     farewell = (not low_energy) and is_farewell_message(user_message)
     greeting = (not low_energy and not farewell) and is_greeting_message(user_message)
     violations = []
+    if (separated and "刚才" not in user_message and
+            re.search(r"比刚才|刚才(?:那|还|说|提|聊|你)|你刚才", text)):
+        violations.append("fact_overreach")
 
     # 1) 事实边界：无论什么状态都检查；问句不算断言，已在历史/档案/摘要/用户话中出现过的词不算新编。
     grounded = "\n".join([
