@@ -32,3 +32,11 @@ backend/write_probe.txt
 
 # 验收运行结果（本地私有，不入库）
 /acceptance/
+
+# P3 本机验收明细和评审记录。对外仅提供汇总。
+/docs/p3-baseline.md
+/docs/p3-live-20261231.md
+/docs/p3-2-acceptance.md
+/docs/p3-3-dialogue.md
+/docs/p3-4-acceptance.md
+/docs/p3-5-acceptance.md

@@ -153,6 +153,7 @@ test('清空对话的确认和提示都说明固定人设与关系进展保留',
   await tick();
 
   assert.match(confirmation, /固定人设与已经确认的关系进展不会改变/);
+  assert.match(confirmation, /继续暂停/);
   assert.match(confirmation, /不会回到初识|不会改变/);
   assert.doesNotMatch(confirmation, /关系状态会重置为初识/);
   const systemText = window.document.querySelector('#messages .message.system').textContent;
@@ -173,6 +174,7 @@ test('清空全部记忆的确认和提示都说明固定人设与关系进展�
   await window.clearAllMemories();
 
   assert.match(confirmation, /固定人设与已经确认的关系进展会保留/);
+  assert.match(confirmation, /话题暂停清单会删除/);
   assert.doesNotMatch(confirmation, /关系会回到初识/);
   const systemText = window.document.querySelector('#messages .message.system').textContent;
   assert.match(systemText, /固定人设与关系进展保留/);

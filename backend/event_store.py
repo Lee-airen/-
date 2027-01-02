@@ -46,7 +46,28 @@ def date_window(text, stamp):
     return [begin.timestamp(), (begin + timedelta(days=days)).timestamp()]
 
 
+# 不依赖“的”字判断归属。第三方近况不能关闭本人事件或使本人在途补记失效。
+_OTHER_ACTOR = re.compile(
+    r"(?:^|[，。！？、\s,]|听说|刚才|今天|昨天|明天|说|看到|告诉我)"
+    r"(?:[他她你]|(?:我的?)?(?:朋友|室友|同学|同事|舍友|队友|同桌|学长|学姐|弟弟|妹妹|哥哥|姐姐)(?!聚会|会))"
+)
+
+
+def reported_event(text, value=""):
+    if not (_OTHER_ACTOR.search(text) or re.search(r"[“”「」\"‘’]", text)):
+        return False
+    if value:
+        # 同一句可分别介绍室友和自己的安排。只接受有独立原文依据的分句。
+        clauses = re.split(r"[，,。；;！？!?\n]", text)
+        evidence = [part for part in clauses if value in part]
+        if evidence and all(not reported_event(part) for part in evidence):
+            return False
+    return True
+
+
 def action(text):
+    if reported_event(text):
+        return None
     if _UNCERTAIN.search(text) or re.search(r"别(?:再)?取消|不要取消|未取消|不取消|不(?:想|要)再?(?:聊|提|谈|问)|还没决定", text):
         return None
     if _CHANGE.search(text):

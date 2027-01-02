@@ -214,6 +214,13 @@ def select_daily_anchor(user_id: str = "default_user", day=None) -> str:
     return rng.choice(DAILY_LIFE_ANCHORS[category])
 
 
+def life_references(user_id, now_sh, current_hour, daily_anchor_hint=None):
+    time_state = get_time_routine_state(current_hour=current_hour, now=now_sh)
+    anchor = daily_anchor_hint or select_daily_anchor(user_id, now_sh.date())
+    moment = select_moment_state(user_id, time_state["period"], now_sh.date())
+    return time_state, anchor, moment
+
+
 def build_system_prompt(
     user_context: str = "",
     current_hour: Optional[int] = None,
@@ -223,12 +230,13 @@ def build_system_prompt(
     boundary_cooldown: bool = False,
     relationship_status: str = "secret_crush",
     relationship_previous_status: Optional[str] = None,
+    now: Optional[datetime] = None,
+    include_tone_samples: bool = True,
+    life=None,
 ) -> str:
     """构建完整的系统提示词：固定人设常驻，详细档案按本轮话题补给。"""
-    now_sh = datetime.now(SHANGHAI_TZ)
-    time_state = get_time_routine_state(current_hour=current_hour, now=now_sh)
-    anchor = daily_anchor_hint or select_daily_anchor(user_id, now_sh.date())
-    moment = select_moment_state(user_id, time_state["period"], now_sh.date())
+    now_sh = now.astimezone(SHANGHAI_TZ) if now else datetime.now(SHANGHAI_TZ)
+    time_state, anchor, moment = life or life_references(user_id, now_sh, current_hour, daily_anchor_hint)
     status = relationship_status if relationship_status in RELATIONSHIP_STATUS_GUIDES else "secret_crush"
     relationship_guide = RELATIONSHIP_STATUS_GUIDES[status]
     transition_guide = ""
@@ -237,6 +245,8 @@ def build_system_prompt(
             (relationship_previous_status, status), ""
         )
 
+    tone_guide = ("口头禅只作语感参考，不要连续照搬：" + "; ".join(PERSONALITY_TRAITS["catchphrases"])
+                  if include_tone_samples else "优先完成知夏本轮的具体请求，不插入无关的日常口头禅。")
     prompt = f"""你是{CHARACTER_NAME}。
 
 ## 固定人物档案（优先级高于旧对话和旧摘要）
@@ -253,7 +263,7 @@ def build_system_prompt(
 {CORE_PREFERENCES}
 
 ### 语感与知识边界
-- 口头禅只作语感参考，不要连续照搬：{'; '.join(PERSONALITY_TRAITS['catchphrases'])}
+- {tone_guide}
 - 知识边界：{PERSONALITY_TRAITS['knowledge_boundary']}
 
 ### 当前关系进展（动态状态；优先级高于旧对话、旧摘要和静态档案中的初始状态描述）
@@ -273,11 +283,12 @@ def build_system_prompt(
 - 今日生活参考（今天可直接当作已发生的自身生活素材）：{anchor}
 - 此刻参考（这会儿你大概在做什么，可选，像顺口一提，不必每轮都说）：{moment}
 只在契合时取用其中一条，不要每轮强行播报，也不要在此基础上添油加醋出新的具体行为或细节；不要把上海或校园的事说成发生在知夏身上。不编造具体区县、街道、小区、宿舍门牌或课程。
+活动本身有依据，也不能推断因此错过了什么、没做什么。知夏在分享时可以只回应他，或说自己的感受。
 
 ## 对话规则
 {CONVERSATION_RULES}
 
-{build_tone_samples_section(status)}
+{build_tone_samples_section(status) if include_tone_samples else ""}
 """
 
     details = select_persona_details(latest_user_message)

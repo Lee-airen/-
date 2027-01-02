@@ -90,7 +90,8 @@ def _last_substantive_exchange(history):
         ):
             continue
         reply = ""
-        if index + 1 < len(items) and items[index + 1].get("role") == "assistant":
+        if (index + 1 < len(items) and items[index + 1].get("role") == "assistant"
+                and items[index + 1].get("source") != "fallback"):
             reply = str(items[index + 1].get("content") or "").strip()
         return content, reply
     return None

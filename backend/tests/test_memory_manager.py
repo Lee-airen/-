@@ -46,6 +46,30 @@ class MemoryManagerTests(unittest.TestCase):
             for item in manager.get_all_memories(user_id)
         ]
 
+    def test_daily_actions_do_not_replace_job(self):
+        manager = self.make_manager()
+        self.store_user(manager, "我的工作是钟表师")
+        for text in ("小星姐，我做完作业了", "我做作业呢", "我做了个梦", "我做饭去了",
+                     "我做完设计了", "我做哪一行？"):
+            with self.subTest(text=text):
+                self.assertNotIn("job", dict(_extract_facts(text)))
+                self.store_user(manager, text)
+        manager.store_llm_facts("u1", [{"slot": "job", "value": "完作业"}], raw="我做完作业了")
+        self.assertEqual(manager.get_slot_value("u1", "job"), "钟表师")
+        for text, job in (("我做销售", "销售"), ("我做软件开发", "软件开发"),
+                          ("我从事陶艺", "陶艺"), ("我的职业是插画师", "插画师")):
+            self.assertEqual(dict(_extract_facts(text)).get("job"), job)
+
+    def test_old_action_job_is_hidden_without_rewriting_file(self):
+        path = self.data_dir_path / "memory_facts.json"
+        row = dict(id="old", slot="job", value="完作业", raw="小星姐，我做完作业了", origin="user_message")
+        path.write_text(json.dumps({"version": 1, "users": {"u1": [row]}}), encoding="utf-8")
+        before = path.read_bytes()
+        manager = self.make_manager()
+        self.assertIsNone(manager.get_slot_value("u1", "job"))
+        self.assertEqual(manager.get_all_memories("u1"), [])
+        self.assertEqual(path.read_bytes(), before)
+
     def test_constructs_when_mem0_is_missing(self):
         with mock.patch.object(memory_module, "_MEM0_AVAILABLE", False):
             manager = MemoryManager(data_dir=self.data_dir, enable_mem0=True)

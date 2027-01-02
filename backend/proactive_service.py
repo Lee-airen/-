@@ -157,7 +157,7 @@ class ProactiveService:
 
     def plan(self, user_id: str, now: Optional[datetime] = None) -> Optional[dict]:
         """决定此刻是否该主动开口；返回 {kind, ...} 或 None。"""
-        if not self._enabled(user_id):
+        if self.engine.chat_in_progress(user_id) or not self._enabled(user_id):
             return None
         now_dt = self._resolve_now(now)
         hour = now_dt.hour + now_dt.minute / 60.0 + now_dt.second / 3600.0
@@ -169,14 +169,15 @@ class ProactiveService:
             return None
 
         history = self.engine._get_history(user_id) or []
-        if proactive_paused(history):
+        pending = self.engine.pending_topics(user_id)
+        if proactive_paused(history, pending=pending):
             return None
         last_ts = self._last_message_ts(history)
         gap = (now_dt.timestamp() - last_ts) if last_ts is not None else float("inf")
 
         if gap >= FOLLOWUP_MIN_GAP_SECONDS:
             fact = self._pick_followup(user_id, history, state, now_dt.timestamp())
-            if fact and not proactive_paused(history, fact.get("memory", "")):
+            if fact and not proactive_paused(history, fact.get("memory", ""), pending=pending):
                 return {
                     "kind": "followup",
                     "fact_id": fact.get("id"),
@@ -223,7 +224,9 @@ class ProactiveService:
             with self.engine.delivery_lock:
                 current = self._resolve_now(now)
                 if (current.date().isoformat() != day or self.engine.delivery_token(user_id) != token
-                        or self.plan(user_id, current) != plan):
+                        or self.plan(user_id, current) != plan
+                        or proactive_paused(self.engine._get_history(user_id), message,
+                                            pending=self.engine.pending_topics(user_id))):
                     return silent()
                 stamp = current.timestamp()
                 mid = hashlib.sha256(f"proactive:{user_id}:{day}".encode()).hexdigest()[:24]

@@ -68,6 +68,13 @@ class _FakeEngine:
     def delivery_state(self, user_id):
         return {}
 
+    def chat_in_progress(self, user_id):
+        return False
+
+    def pending_topics(self, user_id):
+        from response_policy import paused_topics
+        return paused_topics(self._get_history(user_id))
+
     def delivery_token(self, user_id):
         return len(self._get_history(user_id))
 

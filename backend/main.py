@@ -9,10 +9,10 @@ import anyio
 from typing import Literal, Optional
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 
-from chat_engine import ChatEngine, ChatModelError
+from chat_engine import ChatEngine, ChatModelError, DraftRejected, TurnUnavailable
 from mobile_access import mobile_access_allowed
 from proactive_service import ProactiveService
 
@@ -81,6 +81,8 @@ def _is_disconnected(req: Request) -> bool:
 class ChatRequest(BaseModel):
     user_id: str = "default"
     message: str
+    turn_id: Optional[str] = Field(None, min_length=1, max_length=100)
+    retry: bool = False
 
 
 class ChatResponse(BaseModel):
@@ -92,6 +94,12 @@ class ChatResponse(BaseModel):
 class MemoryItem(BaseModel):
     id: str
     memory: str
+
+
+class MemoryEdit(BaseModel, extra="forbid"):
+    version: str = Field(min_length=1, max_length=64)
+    value: str = Field(min_length=1, max_length=64)
+    kind: Literal["corrected", "superseded"]
 
 
 class SettingsUpdate(BaseModel):
@@ -146,7 +154,13 @@ def chat(request: ChatRequest):
             detail="未配置 DEEPSEEK_API_KEY，请在 .env 文件中设置"
         )
 
-    reply = engine.chat(request.user_id, request.message)
+    try:
+        reply = engine.chat(request.user_id, request.message, turn_id=request.turn_id, retry=request.retry)
+    except TurnUnavailable as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ChatModelError as exc:
+        message = str(exc) if isinstance(exc, DraftRejected) else "模型暂时没有响应"
+        return JSONResponse({"error": message, "code": exc.code}, status_code=502)
     return ChatResponse(
         reply=reply,
         user_id=request.user_id,
@@ -165,6 +179,7 @@ async def chat_stream(req: Request, body: ChatRequest):
             body.user_id,
             body.message,
             should_stop=lambda: _is_disconnected(req),
+            turn_id=body.turn_id, retry=body.retry,
         )
         try:
             for token in gen:
@@ -172,10 +187,14 @@ async def chat_stream(req: Request, body: ChatRequest):
                 if _is_disconnected(req):
                     break
                 yield f"data: {json.dumps({'token': token}, ensure_ascii=False)}\n\n"
-        except ChatModelError:
+        except TurnUnavailable as exc:
+            yield f"data: {json.dumps({'error': {'code': 'turn_unavailable', 'message': str(exc)}}, ensure_ascii=False)}\n\n"
+            return
+        except ChatModelError as exc:
             # 一句都没说出口就失败：发一条错误事件，前端给出友好的“重试”入口，
             # 不再把“我不太清楚”当成小星的话展示给用户。
-            yield f"data: {json.dumps({'error': {'code': 'model_unavailable', 'message': '模型暂时没有响应'}}, ensure_ascii=False)}\n\n"
+            message = str(exc) if isinstance(exc, DraftRejected) else "模型暂时没有响应"
+            yield f"data: {json.dumps({'error': {'code': exc.code, 'message': message}}, ensure_ascii=False)}\n\n"
             return
         finally:
             # 中断时关闭生成器，触发 chat_engine 的 finally 把已输出的内容落盘
@@ -233,6 +252,13 @@ def get_memories(user_id: str):
         "mem0_requested": memory_details["mem0_requested"],
         "mem0_error": memory_details["mem0_error"],
     }
+
+
+@app.patch("/api/memories/{user_id}/{memory_id}")
+def edit_memory(user_id: str, memory_id: str, body: MemoryEdit):
+    result = engine.edit_memory(user_id, memory_id, body.version, body.value, body.kind)
+    status = {"ok": 200, "conflict": 409, "invalid": 422}.get(result["status"], 500)
+    return JSONResponse(content=result, status_code=status)
 
 
 @app.delete("/api/memories/{user_id}/{memory_id}")

@@ -132,6 +132,10 @@ def build_memory_context(user_message, now, history=(), structured_facts=(), sum
             reject(uid, "quiet")
         elif fact.get("opt_out") or quiet:
             reject(uid, "opt_out" if fact.get("opt_out") or privacy.opt_out(query) else "quiet")
+        elif (slot == "hobby" and not requested and re.search(r"喜欢(?:哪[个种款一]|什么样的).{1,10}", query)
+              and not query_grams.intersection(_grams(value))):
+            # A specific preference question is not answered by any unrelated leisure activity.
+            reject(uid, "off_topic")
         elif expiry is not None and (_stamp(expiry) or 0) <= stamp:
             reject(uid, "expired")
         elif fact.get("sensitivity", "normal") != "normal" or any(

@@ -451,6 +451,42 @@ a {
   overflow-wrap: anywhere;
 }
 
+.memory-edit, .memory-editor button {
+  border: 1px solid var(--border-strong);
+  color: var(--text-primary);
+  background: var(--bg-input);
+  border-radius: 8px;
+  padding: 5px 10px;
+  font: inherit;
+  cursor: pointer;
+}
+.memory-edit { margin-top: 8px; color: var(--color-info); font-size: 12px; }
+.memory-editor { margin: 12px -22px 0 0; padding-top: 10px; border-top: 1px solid var(--border-subtle); }
+.memory-editor input[name="value"] {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  margin-top: 5px;
+  border: 1px solid var(--border-strong);
+  padding: 8px;
+  border-radius: 8px;
+  color: var(--text-primary);
+  background: var(--bg-input);
+  font: inherit;
+  user-select: text;
+}
+.memory-editor fieldset { margin: 10px 0; border: 0; padding: 0; }
+.memory-editor legend { margin-bottom: 4px; padding: 0; }
+.memory-editor fieldset label { display: inline-flex; align-items: center; gap: 5px; margin-right: 10px; }
+.memory-editor input[type="radio"] { accent-color: var(--accent-hover); }
+.memory-editor output { display: block; color: var(--color-info); overflow-wrap: anywhere; }
+.memory-edit-hint { font-size: 12px; color: var(--text-muted); margin: 6px 0; }
+.memory-edit-error { color: #ffaca9; margin: 6px 0; }
+.memory-edit-actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 10px; }
+.memory-editor button[type="submit"] { background: var(--accent-hover); color: var(--text-on-accent); }
+.memory-editor button:disabled { opacity: .5; cursor: not-allowed; }
+.memory-edit:focus-visible, .memory-editor :focus-visible { outline: 2px solid var(--color-info); }
+
 .memory-delete {
   position: absolute;
   top: 8px;

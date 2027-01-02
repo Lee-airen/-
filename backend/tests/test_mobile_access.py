@@ -127,6 +127,23 @@ class MobileEndpointTests(unittest.TestCase):
         self.assertEqual(page.status_code, 200)
         self.assertIn("小星 · 手机版", page.text)
 
+    def test_stream_failure_reuses_turn_on_normal_endpoint(self):
+        from acceptance.p1_continuity import make_engine
+        engine = make_engine(Path(self.tmp_dir), False)
+        self.addCleanup(engine.client.close)
+        body = dict(user_id="offline", message="风吹过来了", turn_id="logical-1")
+        local = self.TestClient(self.main.app, client=("127.0.0.1", 50000))
+        with mock.patch.object(self.main, "engine", engine), mock.patch.object(self.main, "API_KEY", "offline"):
+            with mock.patch.object(engine.client.chat.completions, "create", side_effect=TimeoutError):
+                failed = local.post("/api/chat/stream", json=body)
+            self.assertIn("model_unavailable", failed.text)
+            body["retry"] = True
+            self.assertTrue(local.post("/api/chat", json=body).json()["reply"])
+            self.assertEqual(2, engine._turn_meta["offline"]["attempt"])
+            self.assertEqual(409, local.post("/api/chat", json=body).status_code)
+            self.assertIn("turn_unavailable", local.post("/api/chat/stream", json=body).text)
+            self.assertEqual(2, len(engine._get_history("offline")))
+
     def test_root_redirects_to_mobile_page(self):
         local = self.TestClient(
             self.main.app, client=("127.0.0.1", 50000), follow_redirects=False
@@ -134,6 +151,40 @@ class MobileEndpointTests(unittest.TestCase):
         res = local.get("/")
         self.assertIn(res.status_code, (302, 307))
         self.assertEqual(res.headers.get("location"), "/m")
+
+    def test_short_draft_failure_and_retry_across_transports(self):
+        from acceptance.p1_continuity import make_engine
+        engine = make_engine(Path(self.tmp_dir), False)
+        self.addCleanup(engine.client.close)
+        local = self.TestClient(self.main.app, client=("127.0.0.1", 50000))
+        body = dict(user_id="limit", message="写一句标语，最多三个字。", turn_id="ad")
+        with mock.patch.object(self.main, "engine", engine), mock.patch.object(self.main, "API_KEY", "offline"):
+            failed = local.post("/api/chat/stream", json=body)
+            self.assertIn("draft_rejected", failed.text)
+            self.assertNotIn('"token"', failed.text)
+            body["retry"] = True
+            failed = local.post("/api/chat", json=body)
+            self.assertEqual(502, failed.status_code)
+            self.assertEqual("draft_rejected", failed.json()["code"])
+            self.assertFalse(engine._get_history("limit"))
+            engine.clear_history("limit")
+            self.assertEqual(409, local.post("/api/chat", json=body).status_code)
+
+    def test_memory_edit_requires_version_and_rejects_slot_change(self):
+        client = self.TestClient(self.main.app, client=("127.0.0.1", 50000))
+        db = self.main.engine.memory_manager
+        db.store_facts("edit-user", [dict(role="user", content="我喜欢滑雪")])
+        url = "/api/memories/edit-user"
+        old = client.get(url).json()["memories"][0]
+        path = url + "/" + old["id"]
+        body = dict(kind="corrected", value="游泳", version=old["edit_version"])
+        self.assertEqual(401, self.client.patch(path, json=body).status_code)
+        self.assertEqual(422, client.patch(path, json=dict(body, slot="job")).status_code)
+        self.assertEqual(422, client.patch(path, json=dict(body, value="密码示例")).status_code)
+        self.assertEqual(200, client.patch(path, json=body).status_code)
+        self.assertEqual(409, client.patch(path, json=body).status_code)
+        new = client.get(url).json()["memories"][0]
+        self.assertEqual(("hobby", "游泳", "corrected"), (new["slot"], new["value"], new["edit_kind"]))
 
 
 if __name__ == "__main__":

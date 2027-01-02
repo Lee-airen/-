@@ -1,5 +1,6 @@
 import sys
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
@@ -154,10 +155,17 @@ class TurnResponsePolicyTests(unittest.TestCase):
 
     def test_turn_policy_gives_short_tone_examples_per_scene(self):
         # 用一两句“像这样”的示范替代纯禁令，模型更容易抓住口吻。
-        for message in ("嗯嗯", "小星姐，中午好啊", "晚安", "今天复习有点累"):
+        for message in ("嗯嗯", "小星姐，中午好啊", "今天复习有点累"):
             with self.subTest(message=message):
                 policy = build_turn_response_policy(message, "dating", history=[])
                 self.assertIn("像这样：", policy)
+
+    def test_farewell_examples_are_optional_but_boundaries_always_apply(self):
+        for flexible in (False, True):
+            with patch("tone_samples.FLEXIBLE_FAREWELL", flexible):
+                policy = build_turn_response_policy("晚安", "dating", history=[])
+                self.assertEqual(not flexible, "像这样：" in policy)
+                self.assertIn("不挽留、不追问、不新开话题", policy)
 
     def test_question_streak_nudges_away_from_ending_with_question(self):
         q_history = [

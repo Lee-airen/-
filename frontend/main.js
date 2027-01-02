@@ -149,13 +149,14 @@ function createWindow() {
 
 // ===== IPC 通信 =====
 
-ipcMain.handle('chat:send', async (event, { userId, message }) => {
+ipcMain.handle('chat:send', async (event, { userId, message, turnId, retry }) => {
   try {
     const response = await fetch(`${BASE_URL}/api/chat`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ user_id: userId, message }),
+      body: JSON.stringify({ user_id: userId, message, turn_id: turnId, retry }),
     });
+    if (response.status === 409) return { error: (await response.json()).detail, code: 'turn_unavailable' };
     return await response.json();
   } catch (error) {
     return { error: `无法连接后端: ${error.message}` };
@@ -204,6 +205,23 @@ ipcMain.handle('memory:get', async (event, userId) => {
     return await response.json();
   } catch (error) {
     return { error: error.message };
+  }
+});
+
+ipcMain.handle('memory:edit', async (event, userId, memoryId, edit) => {
+  try {
+    const response = await fetch(
+      `${BASE_URL}/api/memories/${encodeURIComponent(userId)}/${encodeURIComponent(memoryId)}`,
+      { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(edit) }
+    );
+    const result = await response.json();
+    if (response.ok && result.status === 'ok') return result;
+    return {
+      status: response.status === 409 ? 'conflict' : 'error',
+      message: result.message || '修改未保存，请检查输入和服务版本。',
+    };
+  } catch {
+    return { status: 'error', message: '没有收到保存结果，请刷新确认。' };
   }
 });
 
@@ -357,7 +375,7 @@ ipcMain.handle('history:get', async (event, userId, limit) => {
  *
  * 事件负载统一为 { requestId, type, ... }，type ∈ token | done | error | aborted
  */
-ipcMain.handle('chat:stream', async (event, { requestId, userId, message }) => {
+ipcMain.handle('chat:stream', async (event, { requestId, userId, message, turnId, retry }) => {
   const controller = new AbortController();
   activeStreams.set(requestId, { controller });
   const sender = event.sender;
@@ -371,7 +389,7 @@ ipcMain.handle('chat:stream', async (event, { requestId, userId, message }) => {
     const response = await fetch(`${BASE_URL}/api/chat/stream`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ user_id: userId, message }),
+      body: JSON.stringify({ user_id: userId, message, turn_id: turnId, retry }),
       signal: controller.signal,
     });
 

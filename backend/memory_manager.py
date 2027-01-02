@@ -16,7 +16,8 @@
 import json
 import memory_privacy as privacy
 from memory_intent import question_slots
-from event_store import EventStore, CLOSED, action, date_window, transition
+from turn_context import has_reply_style, is_reply_style
+from event_store import EventStore, CLOSED, action, date_window, reported_event, transition
 import os
 import re
 import threading
@@ -45,6 +46,7 @@ ORIGIN_USER_REPLY = "user_reply"
 ORIGIN_SYSTEM_AUTO = "system_auto"
 ORIGIN_LEGACY = "legacy"
 ORIGIN_LLM = "llm_extract"
+ORIGIN_EDIT = "user_edit"
 
 SLOT_LABELS = {
     "name": "名字",
@@ -70,6 +72,35 @@ SINGLE_VALUE_SLOTS = frozenset({"name", "age", "birthday", "location", "hometown
 MULTI_VALUE_SLOTS = frozenset({"hobby", "dislike", "goal", "pet", "family", "recent_event", "agreement"})
 # 带时效的槽位：到期后自动从检索和面板中消失，不再占用上下文。
 EXPIRING_SLOTS = frozenset({"recent_event", "agreement"})
+EDITABLE_SLOTS = (SINGLE_VALUE_SLOTS | MULTI_VALUE_SLOTS) - EXPIRING_SLOTS - {"year"}
+
+
+def _edit_version(fact):
+    if (fact["slot"] not in EDITABLE_SLOTS or fact.get("expires_at") is not None
+            or fact.get("origin") == ORIGIN_SYSTEM_AUTO):
+        return None
+    return privacy.digest(json.dumps(
+        [fact["id"], fact["slot"], fact["value"], float(fact["ts"]), fact.get("origin"), fact.get("raw")],
+        ensure_ascii=False))
+
+
+def _valid_edit(slot, value):
+    if (not value or len(value) > 64 or re.search(r"[\x00-\x1f\x7f]", value)
+            or privacy.blocked(value) or not _is_usable_value(value, slot)):
+        return False
+    if slot == "age":
+        return bool(re.fullmatch(r"[1-9][0-9]{0,2}", value)) and int(value) <= 130
+    if slot == "birthday":
+        match = re.fullmatch(r"(?:(\d{4})[年/-])?(\d{1,2})[月/-](\d{1,2})[日号]?", value)
+        if not match:
+            return False
+        try:
+            datetime(int(match[1] or 2000), int(match[2]), int(match[3]))
+        except ValueError:
+            return False
+    return True
+
+
 _SLOT_OPPOSITES = {"hobby": "dislike", "dislike": "hobby"}
 
 # 顺序有讲究：dislike 必须在 hobby 前面，避免"我不喜欢跑步"被当成"喜欢跑步"。
@@ -82,7 +113,14 @@ _PATTERNS = [
     ("location", re.compile(r"我的?现居地(?:是|在)\s*([^\s，,。.！!？?；;]{1,12})")),
     ("location", re.compile(r"我(?:住在|家住|现居|常住)\s*([^\s，,。.！!？?；;]{1,12})")),
     ("location", re.compile(r"我在\s*([^\s，,。.！!？?；;]{1,10}?)(?:工作|上班|读书|上学|念书|生活)")),
-    ("job", re.compile(r"我(?:的工作是|从事|是做|做)\s*([^\s，,。.！!？?；;]{1,16})")),
+    ("job", re.compile(r"我(?:的工作是|的职业是|从事|是做|转行做|改行做)\s*([^\s，,。.！!？?；;]{1,16})")),
+    ("job", re.compile(r"我是一名\s*([\u4e00-\u9fff]{1,12}(?:师|员|医生|护士|律师|编辑|记者|司机|木工))$")),
+    # “我做”也常描述一次动作，只有职业或行业表述才自动记入资料。
+    ("job", re.compile(
+        r"我做\s*((?:平面|视觉|室内|工业|产品|服装|建筑|软件|前端|后端|游戏|网站|市场|新媒体|跨境|网络|汽车|自由|全职|专业)?"
+        r"(?:设计|开发|研发|销售|运营|客服|财务|会计|外贸|电商|生意|翻译|教育|餐饮|"
+        r"老师|医生|护士|律师|司机|程序员|工程师|设计师|编辑|记者|摄影师|行业|这行))的?$"
+    )),
     ("dislike", re.compile(r"我(?:不喜欢|讨厌|受不了)\s*([^\s，,。.！!？?；;]{1,20})")),
     ("hobby", re.compile(r"我更?(?:喜欢|热爱|超爱|迷上了?|爱上了?|爱)\s*([^\s，,。.！!？?；;]{1,20})")),
     ("pet", re.compile(r"我(?:养了\s*(?:一只|只)?|有(?:一只|只))\s*([^\s，,。.！!？?；;]{1,12})")),
@@ -236,7 +274,7 @@ def _recorded_at_iso(ts: float) -> str:
 def _metadata(fact):
     slot = fact["slot"]
     origin = fact.get("origin", ORIGIN_LEGACY)
-    source = {ORIGIN_USER_MESSAGE: "user_stated", ORIGIN_USER_REPLY: "user_stated",
+    source = {ORIGIN_USER_MESSAGE: "user_stated", ORIGIN_USER_REPLY: "user_stated", ORIGIN_EDIT: "user_stated",
               ORIGIN_LLM: "model_inferred", ORIGIN_SYSTEM_AUTO: "imported"}.get(origin, "unknown")
     kind = {"goal": "goal", "hobby": "preference", "dislike": "preference",
             "recent_event": "timed_event", "agreement": "agreement"}.get(slot, "stable_fact")
@@ -281,12 +319,24 @@ def _normalize_user_clause(clause: str) -> str:
     return "我" + rest
 
 
+def _invalid_job(slot, value):
+    # 旧规则把“我做完作业了”截成“完作业”。读旧数据和写入时都过滤。
+    return slot == "job" and bool(re.fullmatch(
+        r"(?:(?:完|了|过了|好了|着)(?:个|一个)?.*?(?:作业|设计|功课|家务|饭|梦)|"
+        r"(?:做|写|赶)?(?:作业|功课|家务|饭|梦|课程设计|毕业设计))(?:了|的|呢)?", value or ""
+    ))
+
+
 def _is_usable_value(value: str, slot: Optional[str] = None) -> bool:
+    if _invalid_job(slot, value):
+        return False
     if not value or value in _VALUE_STOPWORDS or privacy.invalid_place(slot, value):
         return False
     if value.startswith(_VALUE_BLOCKED_PREFIXES):
         return False
     if slot in {"hobby", "dislike"}:
+        if is_reply_style(value):
+            return False
         # “我喜欢小星姐这样叫我”“被你夸”是在表达对某人的感受，不是稳定爱好。
         if value.startswith(_RELATIONAL_VALUE_PREFIXES):
             return False
@@ -396,7 +446,7 @@ def _match_clause(clause: str, has_future: bool = False) -> tuple[bool, list[tup
     return matched, results
 
 
-def _extract_facts(message: str) -> list[tuple[str, str]]:
+def _extract_facts(message: str, *, require_job_identity=False) -> list[tuple[str, str]]:
     """
     从一条用户消息里提取事实。
 
@@ -463,6 +513,10 @@ def _extract_facts(message: str) -> list[tuple[str, str]]:
             matches = [(slot, value) for slot, value in matches if slot == "goal"]
         if re.search(r"明天|下周|后天|今晚|今天|稍后|等会|待会|假如|如果|假设", raw_clause):
             matches = [(slot, value) for slot, value in matches if slot != "goal"]
+        if ((require_job_identity and candidate.startswith("我做"))
+                or re.search(r"今晚|今天|临时|这次|帮忙|代班|偶尔", raw_clause)
+                or re.search(r"[?？]", message)):
+            matches = [(slot, value) for slot, value in matches if slot != "job"]
         found.extend(matches)
 
     return found
@@ -669,7 +723,8 @@ class MemoryManager:
             "origin": origin,
             "recorded_at": recorded_at,
         }
-        for key in ("created_at", "fact_source", "confidence", "status", "opt_out", "deleted_at", "sensitivity"):
+        for key in ("created_at", "fact_source", "confidence", "status", "opt_out", "deleted_at", "sensitivity",
+                    "edit_kind", "effective_since"):
             if key in item:
                 fact[key] = item[key]
         expires_at = item.get("expires_at", item.get("valid_until"))
@@ -761,7 +816,8 @@ class MemoryManager:
         """Reject stale context without treating a correction as a deletion."""
         with self._lock:
             return any(f["slot"] != "year" and f["value"] in text and
-                       (at is None or at < f["replaced_at"]) for f in self._archive.get(uid, []))
+                       (at is None or at < f["replaced_at"] or
+                        (f.get("manual_edit") and at == f["replaced_at"])) for f in self._archive.get(uid, []))
 
     def suppressed(self, uid, text, *, at=None):
         with self._lock:
@@ -774,6 +830,8 @@ class MemoryManager:
             return False
 
     def _allowed(self, uid, slot, value, raw):
+        if _invalid_job(slot, value):
+            return False
         if privacy.blocked(raw) or privacy.blocked(value) or privacy.invalid_place(slot, value):
             return False
         key = privacy.digest(privacy.canonical(slot, value))
@@ -792,11 +850,15 @@ class MemoryManager:
                     return False
         return True
 
-    def _archive_replaced(self, uid, previous, replacement):
+    def _archive_replaced(self, uid, previous, replacement, *, edit_kind=None):
         self._epochs[uid] = self.epoch(uid) + 1
         corrected = re.search(r"记错|说错|更正|纠正|弄错|搞错", replacement.get("raw", ""))
-        status = "corrected" if corrected else "superseded"
+        status = edit_kind or ("corrected" if corrected else "superseded")
         row = dict(previous, status=status, replaced_at=replacement["ts"])
+        if edit_kind:
+            row["manual_edit"] = True
+            if status == "superseded":
+                row["valid_until"] = replacement["ts"]
         row[status + "_by"] = replacement["id"]
         self._archive.setdefault(uid, []).append(row)
 
@@ -877,6 +939,8 @@ class MemoryManager:
                 and not f.get("deleted_at") and not f.get("opt_out")
                 and f.get("sensitivity", "normal") == "normal" and f.get("confidence") != "low"
                 and not privacy.blocked(f.get("raw")) and not privacy.blocked(f["value"])
+                and not _invalid_job(f["slot"], f["value"])
+                and not (f["slot"] in {"hobby", "dislike"} and is_reply_style(f["value"]))
                 and not privacy.invalid_place(f["slot"], f["value"])]
 
     def get_slot_value(self, user_id: str, slot: str) -> Optional[str]:
@@ -971,6 +1035,11 @@ class MemoryManager:
         """合并一条事实。容量冲突返回 (None, False)，不挂接事件或修改旧记录。"""
         if expires_at is not None and expires_at <= stamp:
             return 0, False
+        if slot == "job" and origin in (ORIGIN_USER_MESSAGE, ORIGIN_LLM):
+            # 弱行业线索只能填空，补记也不能凭空改写身份。
+            known = any(f["slot"] == "job" and not _invalid_job("job", f["value"]) for f in facts)
+            if (raw or known) and ("job", value) not in _extract_facts(raw, require_job_identity=known):
+                return 0, False
         previous = []
         changed = False
         # 只对明确等价的值做互斥纠正。
@@ -1043,6 +1112,9 @@ class MemoryManager:
             record["reference_date"] = reference_date
         for old in previous:
             self._archive_replaced(user_id, old, record)
+        if slot == "job" and not previous:
+            # 首次确立职业也要使先前排队的旧补记失效。
+            self._epochs[user_id] = self.epoch(user_id) + 1
         facts.append(record)
         if self.events_enabled and slot in EXPIRING_SLOTS:
             self.events.attach(user_id, record)
@@ -1109,6 +1181,7 @@ class MemoryManager:
                 return {"status": "suppressed", "memories_added": 0}
             current = self._prune_expired(self._users.setdefault(user_id, []))
             pairs = _extract_facts(raw) if raw else []
+            contains_style = has_reply_style(raw)
             stopped = retired_activities(raw, pairs)
             for item in facts or []:
                 if not isinstance(item, dict) or item.get("confidence", "high") != "high":
@@ -1117,11 +1190,18 @@ class MemoryManager:
                 value = _clean_value(item.get("value"))
                 if slot not in SLOT_LABELS or slot == "year" or not value:
                     continue
+                # Never restore a displaced value from a delayed or unversioned inference.
+                if any(old.get("manual_edit") and old["slot"] == slot
+                       and privacy.canonical(slot, old["value"]) == privacy.canonical(slot, value)
+                       for old in self._archive.get(user_id, [])):
+                    continue
+                if contains_style and (is_reply_style(value) or value in ("简短", "简洁", "详细", "长回复", "短回复")):
+                    continue
                 if (slot in _SLOT_OPPOSITES and (slot, value) not in pairs
                         and any(activity_match(a, value) for a in stopped)):
                     continue
                 if slot in EXPIRING_SLOTS and self.events_enabled and (
-                        item.get("confidence", "high") != "high" or action(raw or value) or action(value)):
+                        reported_event(raw, value) or reported_event(value) or action(raw or value) or action(value)):
                     continue
                 if slot == "goal" and raw:
                     value = grounded_goal(raw, value)
@@ -1160,6 +1240,7 @@ class MemoryManager:
             with self._lock:
                 if ((epoch is not None and epoch != self.epoch(user_id)) or
                         any(privacy.blocked(m.get("content")) or self.suppressed(user_id, m.get("content", ""))
+                            or (m.get("role") == "user" and has_reply_style(m.get("content")))
                             for m in messages)):
                     return {"status": "skipped", "memories_added": 0}
                 self._mem0.add(messages=messages, user_id=user_id)
@@ -1210,7 +1291,7 @@ class MemoryManager:
                 raw = self._mem0.search(query=query, user_id=user_id, limit=limit)
                 for item in raw.get("results", []):
                     memory = (item.get("memory") or "").strip()
-                    if privacy.blocked(memory) or self.suppressed(user_id, memory):
+                    if privacy.blocked(memory) or self.suppressed(user_id, memory) or self.outdated(user_id, memory):
                         continue
                     if memory and memory not in results:
                         results.append(memory)
@@ -1236,8 +1317,18 @@ class MemoryManager:
                 **_metadata(f),
                 "origin": f.get("origin", ORIGIN_LEGACY),
                 "recorded_at": f.get("recorded_at") or _recorded_at_iso(f.get("ts", time.time())),
-                "evidence": f.get("raw", ""),
+                # One source sentence can contain several independent facts. Do not
+                # expose a displaced value through a sibling's evidence tooltip.
+                "evidence": ("" if f.get("raw") != f["value"]
+                             and self.outdated(user_id, f.get("raw", ""), at=f["ts"])
+                             else f.get("raw", "")),
             }
+            version = _edit_version(f)
+            if version:
+                item["edit_version"] = version
+            if f.get("edit_kind"):
+                item["edit_kind"] = f["edit_kind"]
+                item["effective_since"] = f.get("effective_since")
             if f.get("expires_at"):
                 item["expires_at"] = f["expires_at"]
             if f["id"] in events:
@@ -1251,7 +1342,7 @@ class MemoryManager:
                 raw = self._mem0.get_all(user_id=user_id)
                 for item in raw.get("results", []):
                     memory = (item.get("memory") or "").strip()
-                    if privacy.blocked(memory) or self.suppressed(user_id, memory):
+                    if privacy.blocked(memory) or self.suppressed(user_id, memory) or self.outdated(user_id, memory):
                         continue
                     if memory and all(memory != it["memory"] for it in items):
                         items.append({
@@ -1265,6 +1356,42 @@ class MemoryManager:
                 print(f"[WARN] Mem0 读取失败（已用事实层结果）: {e}")
 
         return items
+
+    def edit_memory(self, user_id, memory_id, version, value, kind):
+        """Replace exactly one visible fact. Compare and persist under the same lock."""
+        with self._lock:
+            current = next((f for f in self._visible_facts(user_id) if f["id"] == memory_id), None)
+            if not current or not version or _edit_version(current) != version:
+                return {"status": "conflict", "message": "这条记忆已变化或不可编辑，请刷新后核对。"}
+            slot = current["slot"]
+            value = value.strip() if isinstance(value, str) else ""
+            if kind not in ("corrected", "superseded") or not _valid_edit(slot, value):
+                return {"status": "invalid", "message": "请填写同一类别的普通事实，不能包含敏感信息。"}
+            if self.suppressed(user_id, value):
+                return {"status": "invalid", "message": "此内容已被拒记或删除，请先在聊天中明确要求重新记住。"}
+            facts = self._users[user_id]
+            key = privacy.canonical(slot, value)
+            if any(f["slot"] in (slot, _SLOT_OPPOSITES.get(slot))
+                   and privacy.canonical(f["slot"], f["value"]) == key for f in facts):
+                return {"status": "invalid", "message": "新值与原值相同，或和已有记忆重复、冲突。"}
+            stamp = time.time()
+            replacement = dict(id=uuid.uuid4().hex[:12], slot=slot, value=value, raw=value,
+                               origin=ORIGIN_EDIT, ts=stamp, recorded_at=_recorded_at_iso(stamp),
+                               edit_kind=kind, fact_source="user_stated", confidence="high")
+            if kind == "superseded":
+                replacement["effective_since"] = stamp
+            prior_archive = list(self._archive.get(user_id, []))
+            prior_epoch = self.epoch(user_id)
+            self._archive_replaced(user_id, current, replacement, edit_kind=kind)
+            self._users[user_id] = [replacement if f is current else f for f in facts]
+            try:
+                self._save()
+            except OSError:
+                self._users[user_id] = facts
+                self._archive[user_id] = prior_archive
+                self._epochs[user_id] = prior_epoch
+                return {"status": "error", "message": "记忆保存失败，原值未更改。"}
+            return {"status": "ok", "id": replacement["id"]}
 
     def delete_memory(self, user_id: str, memory_id: str) -> dict:
         with self._lock:

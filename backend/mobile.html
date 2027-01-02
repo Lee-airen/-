@@ -196,6 +196,7 @@
   const state = {
     isSending: false,
     lastUserMessage: '',
+    lastTurnId: null,
     controller: null,
     typingEl: null,
     currentBubble: null,
@@ -413,7 +414,8 @@
   }
 
   // ===== 错误提示 =====
-  function showError(text) {
+  function showError(text, code) {
+    els.retry.hidden = code === 'turn_unavailable';
     els.errorText.textContent = text || '刚才没接上，可能是网络或服务暂时不太稳。';
     els.errorBar.classList.remove('hidden');
   }
@@ -435,7 +437,11 @@
     if (!text || state.isSending) return;
     hideError();
     state.lastUserMessage = text;
-    if (options.appendUser !== false) addRow('user', text);
+    const retry = options.appendUser === false;
+    if (!retry) {
+      state.lastTurnId = 'mobile-' + Date.now() + '-' + Math.random().toString(36).slice(2);
+      addRow('user', text);
+    }
 
     resetBubbleState();
     setSending(true);
@@ -449,7 +455,7 @@
     try {
       const res = await api('/api/chat/stream', {
         method: 'POST',
-        body: JSON.stringify({ user_id: userId, message: text }),
+        body: JSON.stringify({ user_id: userId, message: text, turn_id: state.lastTurnId, retry }),
         signal: controller.signal,
       });
       const reader = res.body.getReader();
@@ -473,7 +479,7 @@
             finished = true;
             flushBubble();
             removeTyping();
-            showError(payload.error.message || '模型暂时没有响应');
+            showError(payload.error.message || '模型暂时没有响应', payload.error.code);
           } else if (payload.done) {
             finished = true;
           }

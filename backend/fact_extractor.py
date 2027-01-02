@@ -20,6 +20,7 @@ from zoneinfo import ZoneInfo
 
 import memory_privacy as privacy
 from response_policy import is_farewell_message, is_greeting_message, is_low_energy_message
+from turn_context import is_reply_style
 
 
 MEMORY_EXTRACTION_SLOTS = (
@@ -153,7 +154,7 @@ def memory_extraction_candidate(message: str) -> bool:
             return True
         if not clause or re.search(r"[？?]|(?:吗|么|呢)$|是不是|会不会|能不能|要不要", clause):
             continue
-        if _OTHER_SUBJECT_RE.match(clause) or _TRANSIENT_RE.fullmatch(clause):
+        if _OTHER_SUBJECT_RE.match(clause) or _TRANSIENT_RE.fullmatch(clause) or is_reply_style(clause):
             continue
         if any(pattern.search(clause) for pattern in (
             _CANDIDATE_SIGNAL_RE, _NATURAL_SIGNAL_RE, _BACKGROUND_RE, _FOLLOWUP_RE

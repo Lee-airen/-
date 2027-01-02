@@ -27,6 +27,7 @@ class HistoryStore:
         self._lock = threading.RLock()
         self._users: dict[str, list[dict]] = {}
         self._deliveries = {}
+        self._pauses = {}
         self._load()
 
     # ---------- 内部 ----------
@@ -39,6 +40,8 @@ class HistoryStore:
                 data = json.load(f)
             users = data.get("users", {})
             self._deliveries = data.get("deliveries", {})
+            self._pauses = {uid: tuple(topics) for uid, topics in data.get("topic_pauses", {}).items()
+                            if isinstance(topics, list) and all(isinstance(t, str) for t in topics)}
             if isinstance(users, dict):
                 self._users = {
                     uid: [m for m in items
@@ -55,7 +58,8 @@ class HistoryStore:
             self._users = {}
 
     def _save(self):
-        payload = {"version": 1, "users": self._users, "deliveries": self._deliveries}
+        payload = {"version": 1, "users": self._users, "deliveries": self._deliveries,
+                   "topic_pauses": self._pauses}
         tmp = self._path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False)
@@ -74,7 +78,13 @@ class HistoryStore:
         with self._lock:
             return dict(self._deliveries.get(user_id, {}))
 
-    def append(self, user_id: str, role: str, content: str, source: str = None, *, delivery=None):
+    def topic_pauses(self, user_id):
+        """None means legacy history without a checkpoint. An empty tuple means resumed."""
+        with self._lock:
+            return self._pauses.get(user_id)
+
+    def append(self, user_id: str, role: str, content: str, source: str = None, *,
+               delivery=None, topic_pauses=None):
         """追加一条消息并落盘；超过上限只淘汰最旧的。返回这条消息的 ts。
 
         source 可选：如 "fallback" 表示系统兜底模板句（仍保留在历史里供界面/接续使用，
@@ -82,6 +92,8 @@ class HistoryStore:
         """
         with self._lock:
             items = self._users.setdefault(user_id, [])
+            old_pauses = self._pauses.copy()
+            original = list(items)
             ts = time.time()
             # 摘要按时间戳切片；保证同一用户的消息时间戳严格递增。
             if items and ts <= items[-1].get("ts", 0):
@@ -95,23 +107,35 @@ class HistoryStore:
                     return None
                 message["message_id"] = delivery["message_id"]
                 self._deliveries[user_id] = delivery
-                original = list(items)
+            if topic_pauses is not None:
+                self._pauses[user_id] = tuple(topic_pauses)
             items.append(message)
             if len(items) > self._max_records:
                 del items[:len(items) - self._max_records]
             try:
                 self._save()
             except OSError:
+                self._pauses = old_pauses
+                self._users[user_id] = original
                 if delivery:
                     self._deliveries[user_id] = previous
-                    self._users[user_id] = original
                 raise
             return ts
 
-    def clear(self, user_id: str):
+    def clear(self, user_id: str, *, topic_pauses=()):
         with self._lock:
-            self._users.pop(user_id, None)
-            self._save()
+            original = self._users.pop(user_id, [])
+            old_pauses = self._pauses.copy()
+            if topic_pauses:
+                self._pauses[user_id] = tuple(topic_pauses)
+            else:
+                self._pauses.pop(user_id, None)
+            try:
+                self._save()
+            except OSError:
+                self._users[user_id] = original
+                self._pauses = old_pauses
+                raise
 
     def count(self, user_id: str) -> int:
         with self._lock:

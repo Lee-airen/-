@@ -52,6 +52,8 @@ class ContinuityTests(unittest.TestCase):
             engine = Mock()
             engine.delivery_lock = threading.RLock()
             engine.delivery_state.return_value = {}
+            engine.chat_in_progress.return_value = False
+            engine.pending_topics.return_value = ()
             engine.get_settings.return_value = {"proactive_enabled": True}
             engine._get_history.return_value = []
             engine.memory_manager.get_all_memories.return_value = [

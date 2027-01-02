@@ -31,6 +31,7 @@ const RELATIONSHIP_LABELS = Object.freeze({
 const MEMORY_ORIGIN_LABELS = Object.freeze({
   user_message: '对话原话',
   user_reply: '回答追问补记',
+  user_edit: '手动修改',
   system_auto: '系统维护',
   legacy: '旧版记录',
   llm_extract: '小模型补记',
@@ -64,6 +65,7 @@ const state = {
   paceAfterBreak: false,  // 新气泡弹出前的停顿（0.6–1.4 秒）
   unsubStream: null,      // 取消事件订阅的函数
   lastUserMessage: '',    // 最近一次用户消息，失败后“重试”复用
+  lastTurnId: null,
   proactiveTimer: null,   // 主动消息轮询定时器
 };
 
@@ -791,7 +793,7 @@ function nextRequestId() {
 }
 
 // 模型/网络失败时的友好提示 + 重试入口（不把技术错误直接甩给用户）
-function showStreamError(detail) {
+function showStreamError(detail, code) {
   const div = document.createElement('div');
   div.className = 'message system group-start stream-error';
   const bubble = document.createElement('div');
@@ -799,17 +801,18 @@ function showStreamError(detail) {
 
   const text = document.createElement('span');
   text.className = 'stream-error-text';
-  text.textContent = '刚才没接上，可能是网络或服务暂时不太稳。';
+  text.textContent = ['turn_unavailable', 'draft_rejected'].includes(code) ? detail : '刚才没接上，可能是网络或服务暂时不太稳。';
   if (detail) bubble.title = String(detail);
   bubble.appendChild(text);
 
-  if (state.lastUserMessage) {
+  if (state.lastUserMessage && code !== 'turn_unavailable') {
+    const failedTurn = state.lastTurnId;
     const retryBtn = document.createElement('button');
     retryBtn.type = 'button';
     retryBtn.className = 'retry-btn';
     retryBtn.textContent = '重试';
     retryBtn.addEventListener('click', () => {
-      if (state.isSending) return;
+      if (state.isSending || state.lastTurnId !== failedTurn) return;
       div.remove();
       retryLastMessage();
     });
@@ -822,12 +825,12 @@ function showStreamError(detail) {
 }
 
 // 流式失败时退回非流式，保证聊天不断
-async function sendViaFallback(message) {
+async function sendViaFallback(message, retry) {
   try {
-    const result = await window.api.sendMessage(state.userId, message);
+    const result = await window.api.sendMessage(state.userId, message, state.lastTurnId, retry);
     removeTypingIndicator();
     if (result && result.emotion) applyEmotionMeta(result.emotion);
-    if (result && result.error) showStreamError(result.error);
+    if (result && result.error) showStreamError(result.error, result.code);
     else addMessage('bot', (result && result.reply) || '我不太清楚');
   } catch (error) {
     removeTypingIndicator();
@@ -853,13 +856,17 @@ async function dispatchMessage(message, options = {}) {
   showTypingIndicator();
 
   const requestId = nextRequestId();
+  if (appendUserBubble) {
+    document.querySelectorAll('.stream-error .retry-btn').forEach(button => button.remove());
+    state.lastTurnId = 'desktop-' + requestId;
+  }
   state.activeRequestId = requestId;
 
   try {
-    await window.api.startStream(requestId, state.userId, message);
+    await window.api.startStream(requestId, state.userId, message, state.lastTurnId, !appendUserBubble);
   } catch (error) {
     if (state.activeRequestId !== requestId) return;   // 已被新的流程接管
-    await sendViaFallback(message);
+    await sendViaFallback(message, !appendUserBubble);
   }
 }
 
@@ -932,7 +939,7 @@ function handleStreamEvent(evt) {
 
     case 'error':
       finishStreaming('');
-      showStreamError(evt.message);
+      showStreamError(evt.message, evt.code);
       break;
   }
 }
@@ -1049,12 +1056,114 @@ function toggleSettingsPanel() {
   loadRelationship();
 }
 
-async function loadMemories() {
-  const result = await window.api.getMemories(state.userId);
+function addMemoryEditor(card, item, deleteBtn) {
+  const editBtn = document.createElement('button');
+  editBtn.type = 'button';
+  editBtn.className = 'memory-edit';
+  editBtn.textContent = '修改';
+  editBtn.setAttribute('aria-expanded', 'false');
+  card.appendChild(editBtn);
+  editBtn.addEventListener('click', () => {
+    const form = document.createElement('form');
+    form.className = 'memory-editor';
+    form.innerHTML = `
+      <label>新值<input name="value" maxlength="64" autocomplete="off" required></label>
+      <fieldset>
+        <legend>修改原因</legend>
+        <label><input type="radio" name="kind" value="corrected" required>当时记错了</label>
+        <label><input type="radio" name="kind" value="superseded">现在变了</label>
+      </fieldset>
+      <output aria-live="polite"></output>
+      <p class="memory-edit-hint"></p>
+      <p class="memory-edit-error" role="alert"></p>
+      <div class="memory-edit-actions">
+        <button type="button">取消</button>
+        <button type="submit" disabled>保存修改</button>
+      </div>`;
+    const input = form.elements.namedItem('value');
+    const preview = form.querySelector('output');
+    const hint = form.querySelector('.memory-edit-hint');
+    const error = form.querySelector('[role="alert"]');
+    const save = form.querySelector('[type="submit"]');
+    const cancel = form.querySelector('button[type="button"]');
+    const reason = () => form.querySelector('[name="kind"]:checked')?.value;
+    let saving = false;
+    function update() {
+      const value = input.value.trim();
+      preview.textContent = `预览　${item.value} → ${value || '（未填写）'}`;
+      hint.textContent = !reason() ? '请选择修改原因。原聊天记录会保留。'
+        : reason() === 'corrected' ? '旧值视为误记，不作为过去的经历。原聊天记录会保留。'
+        : '新值从保存时起生效，旧值标记为过去的信息。原聊天记录会保留。';
+      error.textContent = '';
+      save.disabled = saving || !reason() || !value || value === item.value;
+    }
+    function close() {
+      if (saving) return;
+      form.remove();
+      editBtn.hidden = false;
+      editBtn.setAttribute('aria-expanded', 'false');
+      deleteBtn.disabled = false;
+      editBtn.focus();
+    }
+    cancel.addEventListener('click', close);
+    form.addEventListener('keydown', event => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        close();
+      }
+    });
+    form.addEventListener('input', update);
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      if (saving || save.disabled) return;
+      const edit = { value: input.value.trim(), kind: reason(), version: item.edit_version };
+      saving = true;
+      const controls = form.querySelectorAll('input, button');
+      controls.forEach(control => { control.disabled = true; });
+      save.textContent = '保存中…';
+      let result;
+      try {
+        result = await window.api.editMemory(state.userId, item.id, edit);
+      } catch {
+        result = { message: '未收到保存结果，请刷新核对。' };
+      }
+      if (result?.status === 'ok' || result?.status === 'conflict') {
+        const refreshed = await loadMemories();
+        if (!refreshed) window.alert(result.status === 'ok'
+          ? '修改已保存，但列表刷新失败，请稍后刷新。' : '这条记忆已经变化，修改未保存。请稍后刷新再核对。');
+        else if (result.status === 'conflict') window.alert('记忆已变化，已重新读取。请核对最新内容后再修改。');
+        else if (result.warning) window.alert(result.warning);
+        return;
+      }
+      saving = false;
+      controls.forEach(control => { control.disabled = false; });
+      save.textContent = '保存修改';
+      error.textContent = result?.message || '未能保存，请刷新核对。';
+      input.focus();
+    });
+    input.value = item.value;
+    update();
+    card.appendChild(form);
+    editBtn.hidden = true;
+    editBtn.setAttribute('aria-expanded', 'true');
+    deleteBtn.disabled = true;
+    input.focus();
+    input.select();
+  });
+}
 
-  if (result.error) {
-    elements.memoryList.innerHTML = `<div class="memory-empty">加载失败: ${result.error}</div>`;
-    return;
+async function loadMemories() {
+  let result;
+  try {
+    result = await window.api.getMemories(state.userId);
+  } catch {
+    result = { error: '未能连接记忆服务。' };
+  }
+
+  if (!Array.isArray(result?.memories) || result.error) {
+    elements.memoryList.textContent = `加载失败：${result?.error || '未收到记忆列表。'}`;
+    return false;
   }
 
   const memories = result.memories || [];
@@ -1077,7 +1186,7 @@ async function loadMemories() {
   // 渲染记忆列表
   if (memories.length === 0) {
     elements.memoryList.innerHTML = '<div class="memory-empty">还没有记忆，聊聊天让我记住你吧～</div>';
-    return;
+    return true;
   }
 
   elements.memoryList.innerHTML = '';
@@ -1100,12 +1209,13 @@ async function loadMemories() {
     } else {
       const provenance = [
         MEMORY_TYPES[item.memory_type] || '结构化事实',
-        MEMORY_ORIGIN_LABELS[item.origin] || '来源未知',
+        item.edit_kind === 'corrected' ? '手动纠错' : item.edit_kind === 'superseded' ? '手动更新'
+          : MEMORY_ORIGIN_LABELS[item.origin] || '来源未知',
         typeof item.updated_at === 'number' ? `更新于 ${formatExpiresAt(item.updated_at)}` : formatMemoryRecordedAt(item.recorded_at),
         item.expires_at ? `有效至 ${formatExpiresAt(item.expires_at)}` : '',
       ].filter(Boolean);
       sourceEl.textContent = provenance.join(' · ');
-      if (item.evidence) sourceEl.title = `来源原话：${item.evidence}`;
+      if (item.evidence) sourceEl.title = item.edit_kind ? `手动填写：${item.evidence}` : `来源原话：${item.evidence}`;
     }
     meta.appendChild(indexEl);
     meta.appendChild(sourceEl);
@@ -1117,7 +1227,7 @@ async function loadMemories() {
     deleteBtn.setAttribute('aria-label', '删除这条记忆');
     deleteBtn.textContent = '×';
     deleteBtn.addEventListener('click', async () => {
-      if (!window.confirm('删除这条记忆？此操作不可撤销。')) return;
+      if (!window.confirm('删除这条长期记忆？原聊天记录仍会保留。此操作不可撤销。')) return;
       deleteBtn.disabled = true;
       try {
         const result = await window.api.deleteMemory(state.userId, item.id);
@@ -1135,18 +1245,20 @@ async function loadMemories() {
 
     div.appendChild(text);
     div.appendChild(meta);
+    if (item.source === 'fact' && item.edit_version && item.value) addMemoryEditor(div, item, deleteBtn);
     div.appendChild(deleteBtn);
     elements.memoryList.appendChild(div);
   });
+  return true;
 }
 
 async function clearAllMemories() {
-  if (!window.confirm('确定清空对话历史和全部长期记忆吗？小星的固定人设与已经确认的关系进展会保留；聊天记录、记忆、当前心情与临时边界冷却会被清空，此操作不可撤销。')) return;
+  if (!window.confirm('确定清空对话历史和全部长期记忆吗？小星的固定人设与已经确认的关系进展会保留。聊天记录、长期记忆和话题暂停清单会删除，当前心情与临时边界冷却会重置。此操作不可撤销。')) return;
   const result = await window.api.clearMemories(state.userId);
   if (result.status === 'ok' || result.memory === 'ok') {
     elements.messages.innerHTML = '';
     state.messageCount = 0;
-    addSystemMessage('对话历史、长期记忆、当前心情和临时边界冷却已全部清空；小星的固定人设与关系进展保留');
+    addSystemMessage('对话历史、长期记忆和话题暂停清单已清空。当前心情与临时边界冷却已重置，小星的固定人设与关系进展保留。');
     await loadEmotion();
     await loadRelationship();
     if (state.memoryPanelOpen) {
@@ -1186,12 +1298,12 @@ elements.input.addEventListener('input', () => {
 
 elements.btnClear.addEventListener('click', async () => {
   if (state.messageCount === 0) return;
-  if (!window.confirm('确定清空对话历史吗？小星的固定人设与已经确认的关系进展不会改变；当前心情和临时边界冷却会重置，此操作不可撤销。')) return;
+  if (!window.confirm('确定清空对话历史吗？小星的固定人设与已经确认的关系进展不会改变。长期记忆会保留，你说过先别提的话题也会继续暂停，等你主动聊起再恢复。当前心情与临时边界冷却会重置。此操作不可撤销。')) return;
   const result = await window.api.clearHistory(state.userId);
   if (result.status === 'ok') {
     elements.messages.innerHTML = '';
     state.messageCount = 0;
-    addSystemMessage('对话已清空，小星的固定人设与关系进展保留');
+    addSystemMessage('对话已清空，长期记忆和话题暂停清单已保留。小星的固定人设与关系进展保留。');
     await loadEmotion();
     await loadRelationship();
   }

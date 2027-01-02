@@ -6,8 +6,8 @@ const { contextBridge, ipcRenderer } = require('electron');
 // 暴露安全的 API 给前端页面
 contextBridge.exposeInMainWorld('api', {
   // 发送消息（非流式，等待完整回复）
-  sendMessage: (userId, message) =>
-    ipcRenderer.invoke('chat:send', { userId, message }),
+  sendMessage: (userId, message, turnId, retry) =>
+    ipcRenderer.invoke('chat:send', { userId, message, turnId, retry }),
 
   // 获取开场白
   getGreeting: (userId) =>
@@ -26,6 +26,9 @@ contextBridge.exposeInMainWorld('api', {
   // 获取所有记忆
   getMemories: (userId) =>
     ipcRenderer.invoke('memory:get', userId),
+
+  editMemory: (userId, memoryId, edit) =>
+    ipcRenderer.invoke('memory:edit', userId, memoryId, edit),
 
   // 删除单条记忆
   deleteMemory: (userId, memoryId) =>
@@ -67,8 +70,8 @@ contextBridge.exposeInMainWorld('api', {
   // ===== 流式对话 =====
 
   // 发起一次流式请求；结果通过 onStreamEvent 推送，返回值只用于收尾状态
-  startStream: (requestId, userId, message) =>
-    ipcRenderer.invoke('chat:stream', { requestId, userId, message }),
+  startStream: (requestId, userId, message, turnId, retry) =>
+    ipcRenderer.invoke('chat:stream', { requestId, userId, message, turnId, retry }),
 
   // 中止本次生成
   abortStream: (requestId) =>

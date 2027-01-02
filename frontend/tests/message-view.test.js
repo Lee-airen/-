@@ -193,13 +193,31 @@ test('done 到达时等队列按节奏播完再收尾，不截断也不抢跑', 
   assert.equal(doc.querySelectorAll('#messages .message.bot').length, 1);
 });
 
+test('限字失败提示可以沿用原轮次重试', async t => {
+  const { window } = createApp();
+  t.after(() => window.close());
+  const doc = window.document;
+  const calls = [];
+  window.api.startStream = async (...args) => calls.push(args);
+  doc.getElementById('message-input').value = '写一个五字以内的标题';
+  await window.sendMessage();
+  window.handleStreamEvent({ requestId: calls[0][0], type: 'error',
+    code: 'draft_rejected', message: '短稿没有满足要求，可以重试。' });
+  assert.match(doc.querySelector('.stream-error').textContent, /短稿/);
+  doc.querySelector('.retry-btn').click();
+  await tick();
+  assert.equal(calls[1][3], calls[0][3]);
+  assert.equal(calls[1][4], true);
+  assert.equal(doc.querySelectorAll('.message.user').length, 1);
+});
+
 test('流式失败显示友好提示，点重试复用上一条用户消息且不重复追加气泡', async () => {
   const dom = createApp();
   const { window } = dom;
   const doc = window.document;
   const calls = [];
-  window.api.startStream = async (requestId, userId, message) => {
-    calls.push({ requestId, userId, message });
+  window.api.startStream = async (requestId, userId, message, turnId, retry) => {
+    calls.push({ requestId, userId, message, turnId, retry });
     return { ok: true };
   };
 
@@ -229,8 +247,22 @@ test('流式失败显示友好提示，点重试复用上一条用户消息且�
 
   assert.equal(calls.length, 2);
   assert.equal(calls[1].message, '在吗');
+  assert.ok(calls[0].turnId);
+  assert.notEqual(calls[0].requestId, calls[1].requestId);
+  assert.equal(calls[0].turnId, calls[1].turnId);
+  assert.equal(calls[0].retry, false);
+  assert.equal(calls[1].retry, true);
   assert.equal(doc.querySelectorAll('#messages .message.user').length, 1);
   assert.equal(doc.querySelector('#messages .stream-error'), null);
+  window.handleStreamEvent({ requestId: calls[1].requestId, type: 'error',
+    code: 'turn_unavailable', message: '请重新发送。' });
+  assert.equal(doc.querySelector('.retry-btn'), null);
+  assert.match(doc.querySelector('.stream-error').textContent, /请重新发送/);
+  input.value = '在吗';
+  window.sendMessage();
+  await tick();
+  assert.notEqual(calls[0].turnId, calls[2].turnId);
+  assert.equal(calls[2].retry, false);
 });
 
 test('多气泡：换行即下一条，最多 3 条，清单行并入同一条，空行忽略', () => {
